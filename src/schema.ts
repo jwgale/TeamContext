@@ -60,6 +60,26 @@ DEFINE FIELD IF NOT EXISTS similarity ON conflicts_with TYPE option<float>;
 DEFINE FIELD IF NOT EXISTS is_duplicate ON conflicts_with TYPE option<bool>;
 DEFINE FIELD IF NOT EXISTS detected_at ON conflicts_with TYPE option<datetime>;
 
+-- Scope aliases (learned + seeded)
+DEFINE TABLE IF NOT EXISTS scope_alias SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS alias ON scope_alias TYPE string;
+DEFINE FIELD IF NOT EXISTS canonical ON scope_alias TYPE string;
+DEFINE FIELD IF NOT EXISTS source ON scope_alias TYPE string
+  ASSERT $value IN ['seed', 'manual', 'learned'];
+DEFINE FIELD IF NOT EXISTS confidence ON scope_alias TYPE float DEFAULT 1.0;
+DEFINE FIELD IF NOT EXISTS usage_count ON scope_alias TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS created_at ON scope_alias TYPE datetime;
+DEFINE INDEX IF NOT EXISTS idx_alias ON scope_alias FIELDS alias UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_canonical ON scope_alias FIELDS canonical;
+
+-- Scope co-occurrence tracking (for alias learning)
+DEFINE TABLE IF NOT EXISTS scope_cooccurrence SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS scope_a ON scope_cooccurrence TYPE string;
+DEFINE FIELD IF NOT EXISTS scope_b ON scope_cooccurrence TYPE string;
+DEFINE FIELD IF NOT EXISTS count ON scope_cooccurrence TYPE int DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS last_seen ON scope_cooccurrence TYPE datetime;
+DEFINE INDEX IF NOT EXISTS idx_cooccur_pair ON scope_cooccurrence FIELDS scope_a, scope_b UNIQUE;
+
 -- Audit log table
 DEFINE TABLE IF NOT EXISTS audit_log SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS timestamp ON audit_log TYPE datetime;

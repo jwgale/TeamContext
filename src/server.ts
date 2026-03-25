@@ -17,6 +17,11 @@ import {
   getConflicts,
   resolveConflict,
   scanConflicts,
+  getRecentEntries,
+  loadAliases,
+  addAlias,
+  removeAlias,
+  listAliases,
   type Kind,
   type Tier,
   type Trust,
@@ -448,6 +453,9 @@ async function main() {
   // Initialize SurrealDB schema
   await initSchema();
 
+  // Load scope aliases from DB (seeds on first run)
+  await loadAliases();
+
   // Track transports by session ID for session reuse
   const transports = new Map<string, StreamableHTTPServerTransport>();
 
@@ -471,13 +479,20 @@ async function main() {
       return;
     }
 
-    // REST API — simple JSON endpoints for git hooks and scripts
-    if (req.url?.startsWith('/api/') && req.method === 'POST') {
-      let body = '';
-      req.on('data', chunk => { body += chunk; });
-      req.on('end', async () => {
-        try {
-          const payload = JSON.parse(body);
+    // REST API — JSON endpoints for git hooks, scripts, and CLI
+    if (req.url?.startsWith('/api/')) {
+      // Parse JSON body for POST/DELETE
+      const readBody = (): Promise<string> => new Promise((resolve) => {
+        let body = '';
+        req.on('data', (chunk: Buffer) => { body += chunk; });
+        req.on('end', () => resolve(body));
+      });
+
+      try {
+        // POST endpoints
+        if (req.method === 'POST') {
+          const raw = await readBody();
+          const payload = raw ? JSON.parse(raw) : {};
 
           if (req.url === '/api/record') {
             const result = await recordContext(payload);
@@ -487,16 +502,78 @@ async function main() {
             const results = await queryContext(payload);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: true, results }));
+          } else if (req.url === '/api/aliases') {
+            // Add alias: { alias, canonical, source? }
+            await addAlias(payload.alias, payload.canonical, payload.source || 'manual');
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true }));
           } else {
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Unknown API endpoint' }));
           }
-        } catch (err) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: (err as Error).message }));
+          return;
         }
-      });
-      return;
+
+        // GET endpoints
+        if (req.method === 'GET') {
+          const url = new URL(req.url, `http://${req.headers.host}`);
+
+          if (url.pathname === '/api/status') {
+            const scope = url.searchParams.get('scope')?.split(',').filter(Boolean);
+            const status = await getStatus({ scope });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, ...status }));
+          } else if (url.pathname === '/api/conflicts') {
+            const scope = url.searchParams.get('scope')?.split(',').filter(Boolean);
+            const result = await getConflicts({ scope, include_resolved: url.searchParams.get('resolved') === 'true' });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, ...result }));
+          } else if (url.pathname === '/api/log') {
+            const limit = parseInt(url.searchParams.get('limit') || '20', 10);
+            const scope = url.searchParams.get('scope')?.split(',').filter(Boolean);
+            const kind = url.searchParams.get('kind') as Kind | undefined;
+            const entries = await getRecentEntries({ limit, scope, kind: kind || undefined });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, entries }));
+          } else if (url.pathname === '/api/aliases') {
+            const aliases = await listAliases();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, aliases }));
+          } else {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Unknown API endpoint' }));
+          }
+          return;
+        }
+
+        // DELETE endpoints
+        if (req.method === 'DELETE') {
+          const url = new URL(req.url, `http://${req.headers.host}`);
+          if (url.pathname === '/api/aliases') {
+            const alias = url.searchParams.get('alias');
+            if (!alias) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'alias parameter required' }));
+              return;
+            }
+            await removeAlias(alias);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true }));
+          } else {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Unknown API endpoint' }));
+          }
+          return;
+        }
+
+        res.writeHead(405, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Method not allowed' }));
+        return;
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: (err as Error).message }));
+        return;
+      }
     }
 
     // MCP endpoint

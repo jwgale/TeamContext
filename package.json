@@ -4,8 +4,12 @@
   "description": "Shared Context Layer — Multi-agent shared memory via MCP",
   "type": "module",
   "main": "dist/server.js",
+  "bin": {
+    "ctx": "./dist/cli.js"
+  },
   "scripts": {
     "dev": "tsx src/server.ts",
+    "ctx": "tsx src/cli.ts",
     "build": "tsc",
     "start": "node dist/server.js",
     "test": "echo \"Error: no test specified\" && exit 1"

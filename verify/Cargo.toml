@@ -1,0 +1,16 @@
+[package]
+name = "scl-verify"
+version = "0.1.0"
+edition = "2024"
+description = "Formal verification of Shared Context Layer protocol using Stateright"
+
+[dependencies]
+stateright = "0.31.0"
+
+[[bin]]
+name = "node-lifecycle"
+path = "src/bin/node_lifecycle.rs"
+
+[[bin]]
+name = "multi-agent"
+path = "src/bin/multi_agent.rs"

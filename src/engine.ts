@@ -54,10 +54,10 @@ export interface ConflictPair {
   similarity: number;
 }
 
-// --- Scope normalization ---
-// Maps common variations to canonical scope tags so that
-// "auth-service", "authentication", "auth" all match
-const SCOPE_ALIASES: Record<string, string> = {
+// --- Scope normalization (DB-backed with in-memory cache) ---
+
+// Seed aliases — loaded into DB on first run, then DB is authoritative
+const SEED_ALIASES: Record<string, string> = {
   'auth-service': 'auth',
   'authentication': 'auth',
   'auth-svc': 'auth',
@@ -80,14 +80,156 @@ const SCOPE_ALIASES: Record<string, string> = {
   'sec': 'security',
 };
 
+// In-memory alias cache — refreshed from DB
+let aliasCache: Record<string, string> = {};
+let aliasCacheLoaded = false;
+
+// Minimum co-occurrences before auto-learning an alias
+const COOCCURRENCE_THRESHOLD = 3;
+
+export async function loadAliases(): Promise<void> {
+  const db = await getDb();
+
+  // Seed on first run: if table is empty, populate from SEED_ALIASES
+  const [existing] = await db.query<[any[]]>(`SELECT count() AS c FROM scope_alias GROUP ALL`);
+  const count = existing?.[0]?.c ?? 0;
+
+  if (count === 0) {
+    for (const [alias, canonical] of Object.entries(SEED_ALIASES)) {
+      await db.query(
+        `CREATE scope_alias SET alias = $alias, canonical = $canonical, source = 'seed', confidence = 1.0, usage_count = 0, created_at = $now`,
+        { alias, canonical, now: new DateTime(new Date().toISOString()) }
+      );
+    }
+    console.log(`Seeded ${Object.keys(SEED_ALIASES).length} scope aliases`);
+  }
+
+  // Load all aliases into cache
+  const [rows] = await db.query<[any[]]>(`SELECT alias, canonical FROM scope_alias`);
+  const cache: Record<string, string> = {};
+  if (rows) {
+    for (const row of rows) {
+      cache[row.alias] = row.canonical;
+    }
+  }
+  aliasCache = cache;
+  aliasCacheLoaded = true;
+}
+
+function getAliasMap(): Record<string, string> {
+  if (!aliasCacheLoaded) {
+    // Fallback to seed if cache not loaded yet (shouldn't happen after init)
+    return SEED_ALIASES;
+  }
+  return aliasCache;
+}
+
+export async function addAlias(alias: string, canonical: string, source: 'manual' | 'learned' = 'manual', confidence = 1.0): Promise<void> {
+  const db = await getDb();
+  const lower = alias.toLowerCase().trim();
+  const canon = canonical.toLowerCase().trim();
+
+  // Upsert — update if exists, create if not
+  const [existing] = await db.query<[any[]]>(
+    `SELECT * FROM scope_alias WHERE alias = $alias`,
+    { alias: lower }
+  );
+
+  if (existing && existing.length > 0) {
+    await db.query(
+      `UPDATE scope_alias SET canonical = $canonical, source = $source, confidence = $confidence WHERE alias = $alias`,
+      { alias: lower, canonical: canon, source, confidence }
+    );
+  } else {
+    await db.query(
+      `CREATE scope_alias SET alias = $alias, canonical = $canonical, source = $source, confidence = $confidence, usage_count = 0, created_at = $now`,
+      { alias: lower, canonical: canon, source, confidence, now: new DateTime(new Date().toISOString()) }
+    );
+  }
+
+  // Refresh cache
+  aliasCache[lower] = canon;
+}
+
+export async function removeAlias(alias: string): Promise<boolean> {
+  const db = await getDb();
+  const lower = alias.toLowerCase().trim();
+  await db.query(`DELETE FROM scope_alias WHERE alias = $alias`, { alias: lower });
+  delete aliasCache[lower];
+  return true;
+}
+
+export async function listAliases(): Promise<Array<{ alias: string; canonical: string; source: string; confidence: number; usage_count: number }>> {
+  const db = await getDb();
+  const [rows] = await db.query<[any[]]>(`SELECT alias, canonical, source, confidence, usage_count FROM scope_alias ORDER BY canonical, alias`);
+  return rows || [];
+}
+
+// Track co-occurrence of scopes and learn aliases when threshold is met
+async function trackCooccurrence(scopes: string[]): Promise<void> {
+  if (scopes.length < 2) return;
+  const db = await getDb();
+  const now = new DateTime(new Date().toISOString());
+
+  // Track all pairs
+  for (let i = 0; i < scopes.length; i++) {
+    for (let j = i + 1; j < scopes.length; j++) {
+      const [a, b] = [scopes[i], scopes[j]].sort();
+
+      const [existing] = await db.query<[any[]]>(
+        `SELECT * FROM scope_cooccurrence WHERE scope_a = $a AND scope_b = $b`,
+        { a, b }
+      );
+
+      if (existing && existing.length > 0) {
+        const newCount = (existing[0].count || 0) + 1;
+        await db.query(
+          `UPDATE scope_cooccurrence SET count = $count, last_seen = $now WHERE scope_a = $a AND scope_b = $b`,
+          { a, b, count: newCount, now }
+        );
+
+        // If threshold met and no alias exists, learn one
+        // The shorter term becomes canonical, longer becomes alias
+        if (newCount >= COOCCURRENCE_THRESHOLD) {
+          const aliases = getAliasMap();
+          if (!aliases[a] && !aliases[b] && a !== b) {
+            const [canonical, alias] = a.length <= b.length ? [a, b] : [b, a];
+            await addAlias(alias, canonical, 'learned', 0.7);
+            console.log(`Learned alias: "${alias}" → "${canonical}" (${newCount} co-occurrences)`);
+          }
+        }
+      } else {
+        await db.query(
+          `CREATE scope_cooccurrence SET scope_a = $a, scope_b = $b, count = 1, last_seen = $now`,
+          { a, b, now }
+        );
+      }
+    }
+  }
+}
+
+// Increment usage count for matched aliases
+async function bumpAliasUsage(scopes: string[]): Promise<void> {
+  const db = await getDb();
+  const aliases = getAliasMap();
+  for (const tag of scopes) {
+    const lower = tag.toLowerCase().trim();
+    if (aliases[lower]) {
+      await db.query(
+        `UPDATE scope_alias SET usage_count = usage_count + 1 WHERE alias = $alias`,
+        { alias: lower }
+      );
+    }
+  }
+}
+
 export function normalizeScope(scope: string[]): string[] {
+  const aliases = getAliasMap();
   const normalized = new Set<string>();
   for (const tag of scope) {
     const lower = tag.toLowerCase().trim();
-    const canonical = SCOPE_ALIASES[lower] || lower;
+    const canonical = aliases[lower] || lower;
     normalized.add(canonical);
-    // Also keep the original if it mapped to something different,
-    // so exact matches still work
     if (canonical !== lower) {
       normalized.add(lower);
     }
@@ -95,19 +237,17 @@ export function normalizeScope(scope: string[]): string[] {
   return Array.from(normalized);
 }
 
-// Expand scope for querying — given input scopes, also include aliases
-// so querying for "auth-service" also finds entries tagged "auth"
 function expandScopeForQuery(scope: string[]): string[] {
+  const aliases = getAliasMap();
   const expanded = new Set<string>();
   for (const tag of scope) {
     const lower = tag.toLowerCase().trim();
     expanded.add(lower);
-    // Add canonical form
-    const canonical = SCOPE_ALIASES[lower];
+    const canonical = aliases[lower];
     if (canonical) expanded.add(canonical);
-    // Add reverse — find all aliases that map to the same canonical
+    // Reverse — find all aliases that map to the same canonical
     const target = canonical || lower;
-    for (const [alias, canon] of Object.entries(SCOPE_ALIASES)) {
+    for (const [alias, canon] of Object.entries(aliases)) {
       if (canon === target) expanded.add(alias);
     }
   }
@@ -234,6 +374,11 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
 
   // Detect semantic conflicts — check existing nodes in same scope
   const conflicts = await detectConflicts(cid, embedding, normalizedScope, nodeId);
+
+  // Track scope co-occurrence for alias learning
+  await trackCooccurrence(normalizedScope);
+  // Bump usage counts for matched aliases
+  await bumpAliasUsage(input.scope || []);
 
   // Audit log
   await db.query(
@@ -764,6 +909,37 @@ export async function initSession(opts?: {
     active_work: activeWork || [],
     conflicts,
   };
+}
+
+export async function getRecentEntries(opts?: {
+  limit?: number;
+  scope?: string[];
+  kind?: Kind;
+}): Promise<ContextNode[]> {
+  const db = await getDb();
+  const conditions: string[] = ["trust != 'stale'"];
+  const params: Record<string, unknown> = {};
+
+  if (opts?.scope && opts.scope.length > 0) {
+    const expandedScope = expandScopeForQuery(opts.scope);
+    conditions.push('scope CONTAINSANY $scope');
+    params.scope = expandedScope;
+  }
+
+  if (opts?.kind) {
+    conditions.push('kind = $kind');
+    params.kind = opts.kind;
+  }
+
+  const limit = opts?.limit || 20;
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+  const [results] = await db.query<[ContextNode[]]>(
+    `SELECT * FROM context_node ${whereClause} ORDER BY occurred_at DESC LIMIT $limit`,
+    { ...params, limit }
+  );
+
+  return results || [];
 }
 
 async function auditLog(db: any, operation: string, author: string, cids: string[]): Promise<void> {
