@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Shared Context Layer — post-commit hook
+# Automatically captures context from git commits
+#
+# Install: cp this file to .git/hooks/post-commit && chmod +x .git/hooks/post-commit
+# Or: ln -sf /path/to/shared-context-layer/hooks/post-commit .git/hooks/post-commit
+
+SCL_URL="${SCL_URL:-http://10.0.0.113:3100}"
+SCL_AUTHOR="${SCL_AUTHOR:-$(git config user.name || echo 'unknown')}"
+
+# Get commit details
+COMMIT_HASH=$(git rev-parse --short HEAD)
+COMMIT_MSG=$(git log -1 --pretty=%B)
+COMMIT_AUTHOR=$(git log -1 --pretty=%an)
+CHANGED_FILES=$(git diff-tree --no-commit-id --name-only -r HEAD | head -20)
+REPO_NAME=$(basename "$(git rev-parse --show-toplevel)")
+
+# Derive scope from directory paths of changed files
+SCOPE=$(echo "$CHANGED_FILES" | awk -F'/' '{
+  if (NF > 1) print $1
+  else print "root"
+}' | sort -u | head -5 | tr '\n' ',' | sed 's/,$//')
+
+# Convert to JSON array
+SCOPE_JSON=$(echo "$SCOPE" | tr ',' '\n' | awk '{printf "\"%s\",", $0}' | sed 's/,$//' | sed 's/^/[/' | sed 's/$/]/')
+
+# Decision signal keywords
+DECISION_PATTERN="(chose|decided|switched to|changed to|replaced|migrated|because|rationale|trade-?off|convention|standard)"
+
+# Detect content type based on commit message
+KIND="insight"
+TIER="L3"
+
+# Check for decision signals
+if echo "$COMMIT_MSG" | grep -qiE "$DECISION_PATTERN"; then
+  KIND="decision"
+  TIER="L1"
+fi
+
+# Check for convention signals
+if echo "$COMMIT_MSG" | grep -qiE "(convention|standard|always use|never use|must use|pattern)"; then
+  KIND="convention"
+  TIER="L1"
+fi
+
+# Check for architecture signals
+if echo "$COMMIT_MSG" | grep -qiE "(architect|redesign|restructur|new service|new module|breaking change)"; then
+  KIND="architecture"
+  TIER="L0"
+fi
+
+# Check for fix/gotcha signals
+if echo "$COMMIT_MSG" | grep -qiE "(fix|bug|gotcha|workaround|hack|hotfix)"; then
+  KIND="gotcha"
+  TIER="L3"
+fi
+
+# Build the content
+CONTENT="[${REPO_NAME}@${COMMIT_HASH}] ${COMMIT_MSG}
+
+Files changed: ${CHANGED_FILES}"
+
+# Escape for JSON
+CONTENT_ESCAPED=$(echo "$CONTENT" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read().strip()))')
+
+# Post to SCL REST API (fire and forget — don't block the commit)
+curl -s -X POST "${SCL_URL}/api/record" \
+  -H 'Content-Type: application/json' \
+  -d "{
+    \"content\": ${CONTENT_ESCAPED},
+    \"kind\": \"${KIND}\",
+    \"tier\": \"${TIER}\",
+    \"scope\": ${SCOPE_JSON},
+    \"author\": \"${SCL_AUTHOR}\",
+    \"source\": \"git_commit\"
+  }" > /dev/null 2>&1 &
+
+exit 0

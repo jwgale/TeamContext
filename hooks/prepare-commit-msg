@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Shared Context Layer — prepare-commit-msg hook
+# Injects relevant shared context as comments in the commit message template
+# so the committer is aware of team decisions before committing.
+#
+# Install: cp this file to .git/hooks/prepare-commit-msg && chmod +x .git/hooks/prepare-commit-msg
+
+SCL_URL="${SCL_URL:-http://10.0.0.113:3100}"
+COMMIT_MSG_FILE="$1"
+COMMIT_SOURCE="$2"
+
+# Only inject on regular commits (not merges, amends, etc.)
+if [ "$COMMIT_SOURCE" != "" ] && [ "$COMMIT_SOURCE" != "message" ]; then
+  exit 0
+fi
+
+# Get changed files to determine scope
+CHANGED_FILES=$(git diff --cached --name-only | head -20)
+if [ -z "$CHANGED_FILES" ]; then
+  exit 0
+fi
+
+# Derive scope from paths
+SCOPE=$(echo "$CHANGED_FILES" | awk -F'/' '{
+  if (NF > 1) print $1
+  else print "root"
+}' | sort -u | head -3 | tr '\n' ',' | sed 's/,$//')
+
+SCOPE_JSON=$(echo "$SCOPE" | tr ',' '\n' | awk '{printf "\"%s\",", $0}' | sed 's/,$//' | sed 's/^/[/' | sed 's/$/]/')
+
+# Query SCL for relevant active work and recent decisions
+RESPONSE=$(curl -s --max-time 3 -X POST "${SCL_URL}/api/query" \
+  -H 'Content-Type: application/json' \
+  -d "{
+    \"query\": \"recent decisions and active work\",
+    \"scope\": ${SCOPE_JSON},
+    \"tiers\": [\"L1\", \"L2\"],
+    \"limit\": 3
+  }" 2>/dev/null)
+
+if [ $? -ne 0 ] || [ -z "$RESPONSE" ]; then
+  exit 0
+fi
+
+# Extract summaries
+CONTEXT=$(echo "$RESPONSE" | python3 -c "
+import sys, json
+try:
+    data = json.load(sys.stdin)
+    results = data.get('results', [])
+    if not results:
+        sys.exit(0)
+    print('# Shared Context (from team):')
+    for r in results[:3]:
+        tier = r.get('tier', '?')
+        trust = r.get('trust', '?')
+        summary = r.get('summary', r.get('content', '')[:80])
+        author = r.get('author', '?')
+        print(f'#   [{tier}/{trust}] {summary} ({author})')
+except:
+    pass
+" 2>/dev/null)
+
+if [ -n "$CONTEXT" ]; then
+  echo "" >> "$COMMIT_MSG_FILE"
+  echo "$CONTEXT" >> "$COMMIT_MSG_FILE"
+fi
+
+exit 0

@@ -471,6 +471,34 @@ async function main() {
       return;
     }
 
+    // REST API — simple JSON endpoints for git hooks and scripts
+    if (req.url?.startsWith('/api/') && req.method === 'POST') {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const payload = JSON.parse(body);
+
+          if (req.url === '/api/record') {
+            const result = await recordContext(payload);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, cid: result.cid, conflicts: result.conflicts.length }));
+          } else if (req.url === '/api/query') {
+            const results = await queryContext(payload);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, results }));
+          } else {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Unknown API endpoint' }));
+          }
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: (err as Error).message }));
+        }
+      });
+      return;
+    }
+
     // MCP endpoint
     if (req.url === '/mcp') {
       const sessionId = req.headers['mcp-session-id'] as string | undefined;
@@ -526,6 +554,7 @@ async function main() {
     console.log(`\n🧠 Shared Context Layer MCP Server v0.2.0`);
     console.log(`   Listening on http://${HOST}:${PORT}`);
     console.log(`   MCP endpoint: http://${HOST}:${PORT}/mcp`);
+    console.log(`   REST API:     http://${HOST}:${PORT}/api/record, /api/query`);
     console.log(`   Health check: http://${HOST}:${PORT}/health`);
     console.log(`\n   Tools: context_record, context_query, context_status, context_init, context_update, context_conflicts`);
     console.log(`   Conflict threshold: 0.80 | Duplicate threshold: 0.95`);
