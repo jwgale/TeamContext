@@ -1,0 +1,20 @@
+[Unit]
+Description=Shared Context Layer MCP Server
+After=network.target surrealdb.service
+Requires=surrealdb.service
+
+[Service]
+Type=simple
+User=jason
+WorkingDirectory=/home/jason/code/shared-context-layer
+ExecStart=/usr/bin/npx tsx src/server.ts
+Restart=on-failure
+RestartSec=5
+Environment=NODE_ENV=production
+Environment=SURREAL_URL=http://127.0.0.1:8000
+Environment=OLLAMA_URL=http://127.0.0.1:11434
+Environment=SCL_PORT=3100
+Environment=SCL_HOST=0.0.0.0
+
+[Install]
+WantedBy=multi-user.target

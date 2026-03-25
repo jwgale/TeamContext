@@ -1,0 +1,14 @@
+[Unit]
+Description=SurrealDB Server
+After=network.target
+
+[Service]
+Type=simple
+User=jason
+ExecStart=/home/jason/.surrealdb/surreal start --no-banner --bind 0.0.0.0:8000 -u root -p root surrealkv:///home/jason/data/surreal.db
+Restart=on-failure
+RestartSec=5
+Environment=SURREAL_LOG=info
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,785 @@
+// Core context engine — content addressing, CRUD, conflict detection
+import { createHash } from 'crypto';
+import { getDb } from './db.js';
+import { generateEmbedding, cosineSimilarity } from './embeddings.js';
+import { DateTime } from 'surrealdb';
+
+// Types matching SPEC-v1.md
+export type Tier = 'L0' | 'L1' | 'L2' | 'L3';
+export type Trust = 'authoritative' | 'consensus' | 'individual' | 'tentative' | 'stale';
+export type Kind = 'architecture' | 'decision' | 'convention' | 'active_work' | 'insight' | 'gotcha';
+export type AccessLevel = 'public' | 'internal' | 'confidential' | 'restricted';
+export type Source = 'agent_session' | 'git_commit' | 'pr_description' | 'manual' | 'artifact_file';
+export type UpdateAction = 'promote' | 'demote' | 'stale' | 'supersede' | 'expire';
+
+// Conflict detection threshold — lowered from 0.85 after stress testing showed
+// semantically contradictory entries (camelCase vs snake_case) scoring 0.8497
+const CONFLICT_THRESHOLD = 0.80;
+// Entries above this threshold with compatible content are likely duplicates
+const DUPLICATE_THRESHOLD = 0.95;
+
+export interface ContextNodeInput {
+  content: string;
+  kind: Kind;
+  tier?: Tier;
+  scope?: string[];
+  relates_to?: string[];
+  supersedes?: string;
+  author: string;
+  source?: Source;
+  access?: AccessLevel;
+}
+
+export interface ContextNode {
+  id: string;
+  cid: string;
+  content: string;
+  summary: string;
+  embedding: number[];
+  tier: Tier;
+  trust: Trust;
+  kind: Kind;
+  author: string;
+  source: Source;
+  occurred_at: string;
+  ingested_at: string;
+  scope: string[];
+  expiry: string | null;
+  access_level: AccessLevel;
+}
+
+export interface ConflictPair {
+  node_a: ContextNode;
+  node_b: ContextNode;
+  similarity: number;
+}
+
+// --- Scope normalization ---
+// Maps common variations to canonical scope tags so that
+// "auth-service", "authentication", "auth" all match
+const SCOPE_ALIASES: Record<string, string> = {
+  'auth-service': 'auth',
+  'authentication': 'auth',
+  'auth-svc': 'auth',
+  'billing-service': 'billing',
+  'billing-svc': 'billing',
+  'payments': 'billing',
+  'payment': 'billing',
+  'api-gateway': 'api-gateway',
+  'gateway': 'api-gateway',
+  'apigateway': 'api-gateway',
+  'database': 'database',
+  'db': 'database',
+  'postgres': 'database',
+  'postgresql': 'database',
+  'webhooks': 'webhooks',
+  'webhook': 'webhooks',
+  'grpc': 'grpc',
+  'protobuf': 'grpc',
+  'security': 'security',
+  'sec': 'security',
+};
+
+export function normalizeScope(scope: string[]): string[] {
+  const normalized = new Set<string>();
+  for (const tag of scope) {
+    const lower = tag.toLowerCase().trim();
+    const canonical = SCOPE_ALIASES[lower] || lower;
+    normalized.add(canonical);
+    // Also keep the original if it mapped to something different,
+    // so exact matches still work
+    if (canonical !== lower) {
+      normalized.add(lower);
+    }
+  }
+  return Array.from(normalized);
+}
+
+// Expand scope for querying — given input scopes, also include aliases
+// so querying for "auth-service" also finds entries tagged "auth"
+function expandScopeForQuery(scope: string[]): string[] {
+  const expanded = new Set<string>();
+  for (const tag of scope) {
+    const lower = tag.toLowerCase().trim();
+    expanded.add(lower);
+    // Add canonical form
+    const canonical = SCOPE_ALIASES[lower];
+    if (canonical) expanded.add(canonical);
+    // Add reverse — find all aliases that map to the same canonical
+    const target = canonical || lower;
+    for (const [alias, canon] of Object.entries(SCOPE_ALIASES)) {
+      if (canon === target) expanded.add(alias);
+    }
+  }
+  return Array.from(expanded);
+}
+
+// Auto-detect tier from kind if not specified
+function inferTier(kind: Kind): Tier {
+  switch (kind) {
+    case 'architecture': return 'L0';
+    case 'decision':
+    case 'convention': return 'L1';
+    case 'active_work': return 'L2';
+    case 'insight':
+    case 'gotcha': return 'L3';
+  }
+}
+
+// Auto-detect trust from tier
+function inferTrust(tier: Tier): Trust {
+  switch (tier) {
+    case 'L0': return 'authoritative';
+    case 'L1': return 'consensus';
+    case 'L2': return 'individual';
+    case 'L3': return 'tentative';
+  }
+}
+
+// Generate content-addressed ID
+function computeCid(content: string, author: string, timestamp: string): string {
+  const hash = createHash('sha256');
+  hash.update(content);
+  hash.update(author);
+  hash.update(timestamp);
+  return hash.digest('hex').substring(0, 16);
+}
+
+// Generate a one-line summary (simple heuristic — first sentence or truncated)
+function generateSummary(content: string): string {
+  const firstSentence = content.split(/[.!?\n]/)[0].trim();
+  if (firstSentence.length <= 120) return firstSentence;
+  return firstSentence.substring(0, 117) + '...';
+}
+
+export async function recordContext(input: ContextNodeInput): Promise<{ cid: string; conflicts: ConflictPair[] }> {
+  const db = await getDb();
+  const now = new Date().toISOString();
+
+  const tier = input.tier || inferTier(input.kind);
+  const trust = inferTrust(tier);
+  const cid = computeCid(input.content, input.author, now);
+  const summary = generateSummary(input.content);
+  const embedding = await generateEmbedding(input.content);
+  const normalizedScope = normalizeScope(input.scope || []);
+
+  // Create the node
+  const [created] = await db.query<[ContextNode[]]>(
+    `CREATE context_node SET
+      cid = $cid,
+      content = $content,
+      summary = $summary,
+      embedding = $embedding,
+      tier = $tier,
+      trust = $trust,
+      kind = $kind,
+      author = $author,
+      source = $source,
+      occurred_at = $occurred_at,
+      ingested_at = $ingested_at,
+      scope = $scope,
+      access_level = $access_level`,
+    {
+      cid,
+      content: input.content,
+      summary,
+      embedding,
+      tier,
+      trust,
+      kind: input.kind,
+      author: input.author,
+      source: input.source || 'agent_session',
+      occurred_at: new DateTime(now),
+      ingested_at: new DateTime(now),
+      scope: normalizedScope,
+      access_level: input.access || 'internal',
+    }
+  );
+
+  const nodeId = (created as any)?.[0]?.id;
+
+  // Create relationship edges
+  if (input.relates_to && nodeId) {
+    for (const relatedCid of input.relates_to) {
+      const [targets] = await db.query<[ContextNode[]]>(
+        `SELECT * FROM context_node WHERE cid = $cid`,
+        { cid: relatedCid }
+      );
+      if (targets && targets.length > 0) {
+        await db.query(
+          `RELATE $from->related_to->$to`,
+          { from: nodeId, to: (targets[0] as any).id }
+        );
+      }
+    }
+  }
+
+  if (input.supersedes && nodeId) {
+    const [targets] = await db.query<[ContextNode[]]>(
+      `SELECT * FROM context_node WHERE cid = $cid`,
+      { cid: input.supersedes }
+    );
+    if (targets && targets.length > 0) {
+      await db.query(
+        `RELATE $from->supersedes->$to`,
+        { from: nodeId, to: (targets[0] as any).id }
+      );
+      // Mark superseded node as stale
+      await db.query(
+        `UPDATE $target SET trust = 'stale'`,
+        { target: (targets[0] as any).id }
+      );
+    }
+  }
+
+  // Detect semantic conflicts — check existing nodes in same scope
+  const conflicts = await detectConflicts(cid, embedding, normalizedScope, nodeId);
+
+  // Audit log
+  await db.query(
+    `CREATE audit_log SET
+      timestamp = $ts,
+      operation = 'record',
+      agent_id = $agent,
+      engineer = $engineer,
+      scopes_accessed = $scopes`,
+    {
+      ts: new DateTime(now),
+      agent: input.author,
+      engineer: input.author.split('-')[0],
+      scopes: normalizedScope,
+    }
+  );
+
+  return { cid, conflicts };
+}
+
+async function detectConflicts(
+  newCid: string,
+  newEmbedding: number[],
+  scope: string[],
+  newNodeId: string
+): Promise<ConflictPair[]> {
+  const db = await getDb();
+  const conflicts: ConflictPair[] = [];
+
+  // Find nodes in overlapping scopes (exclude the node we just created)
+  // Use expanded scope for broader matching
+  let query: string;
+  let params: Record<string, unknown>;
+
+  if (scope.length > 0) {
+    const expandedScope = expandScopeForQuery(scope);
+    query = `SELECT * FROM context_node WHERE cid != $cid AND scope CONTAINSANY $scope AND trust != 'stale'`;
+    params = { cid: newCid, scope: expandedScope };
+  } else {
+    query = `SELECT * FROM context_node WHERE cid != $cid AND trust != 'stale'`;
+    params = { cid: newCid };
+  }
+
+  const [candidates] = await db.query<[ContextNode[]]>(query, params);
+
+  if (!candidates) return conflicts;
+
+  for (const candidate of candidates) {
+    if (!candidate.embedding || candidate.embedding.length === 0) continue;
+
+    const similarity = cosineSimilarity(newEmbedding, candidate.embedding);
+
+    if (similarity > CONFLICT_THRESHOLD) {
+      const isDuplicate = similarity > DUPLICATE_THRESHOLD;
+
+      conflicts.push({
+        node_a: { cid: newCid } as ContextNode,
+        node_b: candidate,
+        similarity,
+      });
+
+      // Create conflicts_with edge
+      if (newNodeId && (candidate as any).id) {
+        await db.query(
+          `RELATE $from->conflicts_with->$to SET similarity = $sim, is_duplicate = $dup, detected_at = $ts`,
+          {
+            from: newNodeId,
+            to: (candidate as any).id,
+            sim: similarity,
+            dup: isDuplicate,
+            ts: new DateTime(new Date().toISOString()),
+          }
+        );
+      }
+    }
+  }
+
+  return conflicts;
+}
+
+export async function queryContext(opts: {
+  query: string;
+  tiers?: Tier[];
+  trust_min?: Trust;
+  scope?: string[];
+  since?: string;
+  limit?: number;
+}): Promise<ContextNode[]> {
+  const db = await getDb();
+  const startTime = Date.now();
+
+  // Generate embedding for the query
+  const queryEmbedding = await generateEmbedding(opts.query);
+
+  // Build filter conditions
+  const conditions: string[] = ["trust != 'stale'"];
+  const params: Record<string, unknown> = {};
+
+  if (opts.tiers && opts.tiers.length > 0) {
+    conditions.push('tier IN $tiers');
+    params.tiers = opts.tiers;
+  }
+
+  if (opts.scope && opts.scope.length > 0) {
+    // Expand scope to include aliases for broader matching
+    const expandedScope = expandScopeForQuery(opts.scope);
+    conditions.push('scope CONTAINSANY $scope');
+    params.scope = expandedScope;
+  }
+
+  if (opts.since) {
+    conditions.push('occurred_at >= $since');
+    params.since = new DateTime(opts.since);
+  }
+
+  const trustOrder: Trust[] = ['authoritative', 'consensus', 'individual', 'tentative', 'stale'];
+  if (opts.trust_min) {
+    const minIndex = trustOrder.indexOf(opts.trust_min);
+    const allowedTrusts = trustOrder.slice(0, minIndex + 1);
+    conditions.push('trust IN $allowed_trusts');
+    params.allowed_trusts = allowedTrusts;
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const limit = opts.limit || 10;
+
+  const [results] = await db.query<[ContextNode[]]>(
+    `SELECT * FROM context_node ${whereClause}`,
+    params
+  );
+
+  if (!results || results.length === 0) return [];
+
+  // Rank by cosine similarity to query
+  const scored = results
+    .filter(r => r.embedding && r.embedding.length > 0)
+    .map(r => ({
+      node: r,
+      score: cosineSimilarity(queryEmbedding, r.embedding),
+    }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit);
+
+  // Audit log
+  const elapsed = Date.now() - startTime;
+  await db.query(
+    `CREATE audit_log SET
+      timestamp = $ts,
+      operation = 'query',
+      agent_id = 'system',
+      engineer = 'system',
+      query = $query,
+      results_count = $count,
+      response_time_ms = $elapsed`,
+    {
+      ts: new DateTime(new Date().toISOString()),
+      query: opts.query,
+      count: scored.length,
+      elapsed,
+    }
+  );
+
+  return scored.map(s => s.node);
+}
+
+export async function updateContext(opts: {
+  target: string;
+  action: UpdateAction;
+  new_trust?: Trust;
+  reason?: string;
+  superseded_by?: string;
+  author: string;
+}): Promise<{ success: boolean; message: string }> {
+  const db = await getDb();
+
+  // Find the target node
+  const [targets] = await db.query<[ContextNode[]]>(
+    `SELECT * FROM context_node WHERE cid = $cid`,
+    { cid: opts.target }
+  );
+
+  if (!targets || targets.length === 0) {
+    return { success: false, message: `No context node found with CID: ${opts.target}` };
+  }
+
+  const node = targets[0] as any;
+  const now = new Date().toISOString();
+
+  switch (opts.action) {
+    case 'promote': {
+      const newTrust = opts.new_trust || getNextTrust(node.trust);
+      await db.query(`UPDATE $id SET trust = $trust`, { id: node.id, trust: newTrust });
+      await auditLog(db, 'update_promote', opts.author, [opts.target]);
+      return { success: true, message: `Promoted ${opts.target} from ${node.trust} to ${newTrust}` };
+    }
+
+    case 'demote': {
+      const newTrust = opts.new_trust || getPrevTrust(node.trust);
+      await db.query(`UPDATE $id SET trust = $trust`, { id: node.id, trust: newTrust });
+      await auditLog(db, 'update_demote', opts.author, [opts.target]);
+      return { success: true, message: `Demoted ${opts.target} from ${node.trust} to ${newTrust}` };
+    }
+
+    case 'stale': {
+      await db.query(`UPDATE $id SET trust = 'stale'`, { id: node.id });
+      await auditLog(db, 'update_stale', opts.author, [opts.target]);
+      return { success: true, message: `Marked ${opts.target} as stale${opts.reason ? ': ' + opts.reason : ''}` };
+    }
+
+    case 'supersede': {
+      if (!opts.superseded_by) {
+        return { success: false, message: 'superseded_by CID is required for supersede action' };
+      }
+      await db.query(`UPDATE $id SET trust = 'stale'`, { id: node.id });
+      // Create supersedes edge from new node to old
+      const [newNodes] = await db.query<[ContextNode[]]>(
+        `SELECT * FROM context_node WHERE cid = $cid`,
+        { cid: opts.superseded_by }
+      );
+      if (newNodes && newNodes.length > 0) {
+        await db.query(
+          `RELATE $from->supersedes->$to`,
+          { from: (newNodes[0] as any).id, to: node.id }
+        );
+      }
+      await auditLog(db, 'update_supersede', opts.author, [opts.target, opts.superseded_by]);
+      return { success: true, message: `${opts.target} superseded by ${opts.superseded_by}` };
+    }
+
+    case 'expire': {
+      const expiryDate = new DateTime(now);
+      await db.query(`UPDATE $id SET trust = 'stale', expiry = $expiry`, { id: node.id, expiry: expiryDate });
+      await auditLog(db, 'update_expire', opts.author, [opts.target]);
+      return { success: true, message: `Expired ${opts.target}` };
+    }
+
+    default:
+      return { success: false, message: `Unknown action: ${opts.action}` };
+  }
+}
+
+function getNextTrust(current: Trust): Trust {
+  const order: Trust[] = ['tentative', 'individual', 'consensus', 'authoritative'];
+  const idx = order.indexOf(current);
+  return idx < order.length - 1 ? order[idx + 1] : current;
+}
+
+function getPrevTrust(current: Trust): Trust {
+  const order: Trust[] = ['tentative', 'individual', 'consensus', 'authoritative'];
+  const idx = order.indexOf(current);
+  return idx > 0 ? order[idx - 1] : current;
+}
+
+export async function getConflicts(opts?: {
+  scope?: string[];
+  include_resolved?: boolean;
+}): Promise<{
+  conflicts: Array<{
+    node_a: ContextNode;
+    node_b: ContextNode;
+    similarity: number;
+    is_duplicate: boolean;
+    detected_at: string;
+  }>;
+}> {
+  const db = await getDb();
+
+  // Query conflict edges with full node data
+  const [edges] = await db.query<[any[]]>(
+    `SELECT *, in.cid AS in_cid, in.content AS in_content, in.summary AS in_summary,
+            in.tier AS in_tier, in.trust AS in_trust, in.kind AS in_kind,
+            in.author AS in_author, in.scope AS in_scope, in.occurred_at AS in_occurred_at,
+            out.cid AS out_cid, out.content AS out_content, out.summary AS out_summary,
+            out.tier AS out_tier, out.trust AS out_trust, out.kind AS out_kind,
+            out.author AS out_author, out.scope AS out_scope, out.occurred_at AS out_occurred_at
+     FROM conflicts_with
+     ORDER BY similarity DESC
+     LIMIT 50`
+  );
+
+  if (!edges || edges.length === 0) {
+    return { conflicts: [] };
+  }
+
+  const conflicts = edges
+    .filter(edge => {
+      // Filter out conflicts where either node is stale (resolved)
+      if (!opts?.include_resolved) {
+        if (edge.in_trust === 'stale' || edge.out_trust === 'stale') return false;
+      }
+      // Filter by scope if provided
+      if (opts?.scope && opts.scope.length > 0) {
+        const expandedScope = expandScopeForQuery(opts.scope);
+        const inScope = edge.in_scope || [];
+        const outScope = edge.out_scope || [];
+        const hasOverlap = expandedScope.some(
+          (s: string) => inScope.includes(s) || outScope.includes(s)
+        );
+        if (!hasOverlap) return false;
+      }
+      return true;
+    })
+    .map((edge: any) => ({
+      node_a: {
+        cid: edge.out_cid,
+        content: edge.out_content,
+        summary: edge.out_summary,
+        tier: edge.out_tier,
+        trust: edge.out_trust,
+        kind: edge.out_kind,
+        author: edge.out_author,
+        scope: edge.out_scope,
+        occurred_at: edge.out_occurred_at,
+      } as ContextNode,
+      node_b: {
+        cid: edge.in_cid,
+        content: edge.in_content,
+        summary: edge.in_summary,
+        tier: edge.in_tier,
+        trust: edge.in_trust,
+        kind: edge.in_kind,
+        author: edge.in_author,
+        scope: edge.in_scope,
+        occurred_at: edge.in_occurred_at,
+      } as ContextNode,
+      similarity: edge.similarity || 0,
+      is_duplicate: edge.is_duplicate || false,
+      detected_at: edge.detected_at || '',
+    }));
+
+  return { conflicts };
+}
+
+// Retroactive conflict scan — finds conflicts between existing entries
+// that were missed at record time (e.g. due to threshold changes)
+export async function scanConflicts(): Promise<{ found: number; pairs: ConflictPair[] }> {
+  const db = await getDb();
+  const pairs: ConflictPair[] = [];
+
+  const [nodes] = await db.query<[ContextNode[]]>(
+    `SELECT * FROM context_node WHERE trust != 'stale'`
+  );
+
+  if (!nodes || nodes.length < 2) return { found: 0, pairs };
+
+  // Check all pairs for conflicts not yet recorded
+  for (let i = 0; i < nodes.length; i++) {
+    for (let j = i + 1; j < nodes.length; j++) {
+      const a = nodes[i];
+      const b = nodes[j];
+      if (!a.embedding?.length || !b.embedding?.length) continue;
+
+      const similarity = cosineSimilarity(a.embedding, b.embedding);
+      if (similarity <= CONFLICT_THRESHOLD) continue;
+
+      // Check if edge already exists
+      const [existing] = await db.query<[any[]]>(
+        `SELECT * FROM conflicts_with WHERE (in = $a AND out = $b) OR (in = $b AND out = $a)`,
+        { a: (a as any).id, b: (b as any).id }
+      );
+
+      if (existing && existing.length > 0) continue;
+
+      const isDuplicate = similarity > DUPLICATE_THRESHOLD;
+
+      // Create the edge
+      await db.query(
+        `RELATE $from->conflicts_with->$to SET similarity = $sim, is_duplicate = $dup, detected_at = $ts`,
+        {
+          from: (a as any).id,
+          to: (b as any).id,
+          sim: similarity,
+          dup: isDuplicate,
+          ts: new DateTime(new Date().toISOString()),
+        }
+      );
+
+      pairs.push({
+        node_a: a,
+        node_b: b,
+        similarity,
+      });
+    }
+  }
+
+  return { found: pairs.length, pairs };
+}
+
+export async function resolveConflict(opts: {
+  keep: string;
+  discard: string;
+  reason?: string;
+  author: string;
+}): Promise<{ success: boolean; message: string }> {
+  const db = await getDb();
+
+  // Mark the discarded node as stale
+  const [discarded] = await db.query<[ContextNode[]]>(
+    `SELECT * FROM context_node WHERE cid = $cid`,
+    { cid: opts.discard }
+  );
+
+  if (!discarded || discarded.length === 0) {
+    return { success: false, message: `No node found with CID: ${opts.discard}` };
+  }
+
+  await db.query(`UPDATE $id SET trust = 'stale'`, { id: (discarded[0] as any).id });
+
+  // Optionally promote the kept node
+  const [kept] = await db.query<[ContextNode[]]>(
+    `SELECT * FROM context_node WHERE cid = $cid`,
+    { cid: opts.keep }
+  );
+
+  if (kept && kept.length > 0) {
+    const currentTrust = (kept[0] as any).trust;
+    if (currentTrust === 'tentative' || currentTrust === 'individual') {
+      await db.query(`UPDATE $id SET trust = 'consensus'`, { id: (kept[0] as any).id });
+    }
+  }
+
+  await auditLog(db, 'resolve_conflict', opts.author, [opts.keep, opts.discard]);
+
+  return {
+    success: true,
+    message: `Conflict resolved. Kept ${opts.keep}, discarded ${opts.discard}${opts.reason ? '. Reason: ' + opts.reason : ''}`,
+  };
+}
+
+export async function getStatus(opts?: {
+  scope?: string[];
+}): Promise<{ active_work: ContextNode[]; recent_decisions: ContextNode[] }> {
+  const db = await getDb();
+
+  let scopeFilter = '';
+  const params: Record<string, unknown> = {};
+
+  if (opts?.scope && opts.scope.length > 0) {
+    const expandedScope = expandScopeForQuery(opts.scope);
+    scopeFilter = `AND scope CONTAINSANY $scope`;
+    params.scope = expandedScope;
+  }
+
+  // Active L2 work items
+  const [activeWork] = await db.query<[ContextNode[]]>(
+    `SELECT * FROM context_node WHERE tier = 'L2' AND trust != 'stale' ${scopeFilter} ORDER BY occurred_at DESC LIMIT 20`,
+    params
+  );
+
+  // Recent L1 decisions (last 24 hours)
+  const oneDayAgo = new DateTime(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
+  const [recentDecisions] = await db.query<[ContextNode[]]>(
+    `SELECT * FROM context_node WHERE tier = 'L1' AND occurred_at >= $since ${scopeFilter} ORDER BY occurred_at DESC LIMIT 20`,
+    { ...params, since: oneDayAgo }
+  );
+
+  return {
+    active_work: activeWork || [],
+    recent_decisions: recentDecisions || [],
+  };
+}
+
+export async function initSession(opts?: {
+  scope?: string[];
+  max_tokens?: number;
+}): Promise<{
+  architecture: ContextNode[];
+  recent_decisions: ContextNode[];
+  active_work: ContextNode[];
+  conflicts: ConflictPair[];
+}> {
+  const db = await getDb();
+
+  let scopeFilter = '';
+  const params: Record<string, unknown> = {};
+
+  if (opts?.scope && opts.scope.length > 0) {
+    const expandedScope = expandScopeForQuery(opts.scope);
+    scopeFilter = `AND scope CONTAINSANY $scope`;
+    params.scope = expandedScope;
+  }
+
+  // L0 architecture — always loaded
+  const [architecture] = await db.query<[ContextNode[]]>(
+    `SELECT * FROM context_node WHERE tier = 'L0' AND trust != 'stale' ${scopeFilter} ORDER BY occurred_at DESC`,
+    params
+  );
+
+  // L1 recent decisions relevant to scope
+  const oneWeekAgo = new DateTime(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString());
+  const [recentDecisions] = await db.query<[ContextNode[]]>(
+    `SELECT * FROM context_node WHERE tier = 'L1' AND trust != 'stale' AND occurred_at >= $since ${scopeFilter} ORDER BY occurred_at DESC LIMIT 10`,
+    { ...params, since: oneWeekAgo }
+  );
+
+  // L2 active work by other agents in overlapping scope
+  const [activeWork] = await db.query<[ContextNode[]]>(
+    `SELECT * FROM context_node WHERE tier = 'L2' AND trust != 'stale' ${scopeFilter} ORDER BY occurred_at DESC LIMIT 10`,
+    params
+  );
+
+  // Unresolved conflicts
+  const { conflicts: conflictList } = await getConflicts({ scope: opts?.scope });
+
+  const conflicts: ConflictPair[] = conflictList.map(c => ({
+    node_a: c.node_a,
+    node_b: c.node_b,
+    similarity: c.similarity,
+  }));
+
+  // Audit log
+  await db.query(
+    `CREATE audit_log SET
+      timestamp = $ts,
+      operation = 'init',
+      agent_id = 'system',
+      engineer = 'system',
+      scopes_accessed = $scopes`,
+    {
+      ts: new DateTime(new Date().toISOString()),
+      scopes: opts?.scope || [],
+    }
+  );
+
+  return {
+    architecture: architecture || [],
+    recent_decisions: recentDecisions || [],
+    active_work: activeWork || [],
+    conflicts,
+  };
+}
+
+async function auditLog(db: any, operation: string, author: string, cids: string[]): Promise<void> {
+  await db.query(
+    `CREATE audit_log SET
+      timestamp = $ts,
+      operation = $op,
+      agent_id = $agent,
+      engineer = $engineer,
+      scopes_accessed = $cids`,
+    {
+      ts: new DateTime(new Date().toISOString()),
+      op: operation,
+      agent: author,
+      engineer: author.split('-')[0],
+      cids,
+    }
+  );
+}

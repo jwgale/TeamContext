@@ -1,0 +1,550 @@
+// Shared Context Layer — MCP Server
+// Exposes 6 tools: context_record, context_query, context_status, context_init,
+// context_update, context_conflicts
+// over streamable HTTP transport for LAN access
+
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { createServer, IncomingMessage, ServerResponse } from 'http';
+import { z } from 'zod';
+import { initSchema } from './db.js';
+import {
+  recordContext,
+  queryContext,
+  getStatus,
+  initSession,
+  updateContext,
+  getConflicts,
+  resolveConflict,
+  scanConflicts,
+  type Kind,
+  type Tier,
+  type Trust,
+  type Source,
+  type AccessLevel,
+  type UpdateAction,
+} from './engine.js';
+
+const PORT = parseInt(process.env.SCL_PORT || '3100', 10);
+const HOST = process.env.SCL_HOST || '0.0.0.0';
+
+function createMcpServer(): McpServer {
+  const mcp = new McpServer({
+    name: 'shared-context-layer',
+    version: '0.2.0',
+  });
+
+  // --- Tool: context_record ---
+  mcp.tool(
+    'context_record',
+    'Record a piece of shared context — a decision, convention, discovery, or active work item. Call this when you make architectural decisions, discover gotchas, establish conventions, or start/finish significant work. Scope tags are auto-normalized (e.g. "auth-service" and "authentication" both map to "auth").',
+    {
+      content: z.string().describe('The knowledge to record'),
+      kind: z.enum(['architecture', 'decision', 'convention', 'active_work', 'insight', 'gotcha'])
+        .describe('What type of knowledge this is'),
+      tier: z.enum(['L0', 'L1', 'L2', 'L3']).optional()
+        .describe('Abstraction level (auto-detected from kind if not set)'),
+      scope: z.array(z.string()).optional()
+        .describe('Module/feature tags, e.g. ["auth", "oauth"]. Tags are auto-normalized.'),
+      relates_to: z.array(z.string()).optional()
+        .describe('CIDs of related context nodes'),
+      supersedes: z.string().optional()
+        .describe('CID of the context node this replaces'),
+      author: z.string()
+        .describe('Identity of the agent/engineer recording this'),
+      source: z.enum(['agent_session', 'git_commit', 'pr_description', 'manual', 'artifact_file']).optional()
+        .describe('How this context was captured'),
+      access: z.enum(['public', 'internal', 'confidential', 'restricted']).optional()
+        .describe('Access classification'),
+    },
+    async (params) => {
+      try {
+        const result = await recordContext({
+          content: params.content,
+          kind: params.kind as Kind,
+          tier: params.tier as Tier | undefined,
+          scope: params.scope,
+          relates_to: params.relates_to,
+          supersedes: params.supersedes,
+          author: params.author,
+          source: params.source as Source | undefined,
+          access: params.access as AccessLevel | undefined,
+        });
+
+        let response = `Context recorded. CID: ${result.cid}`;
+
+        if (result.conflicts.length > 0) {
+          response += `\n\n⚠️ ${result.conflicts.length} potential conflict(s) detected:\n`;
+          for (const c of result.conflicts) {
+            response += `- Similarity ${c.similarity.toFixed(3)} with CID ${c.node_b.cid}: "${c.node_b.summary}"\n`;
+          }
+          response += `\nUse context_conflicts to review and resolve.`;
+        }
+
+        return {
+          content: [{ type: 'text' as const, text: response }],
+        };
+      } catch (err) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `Error recording context: ${(err as Error).message}`,
+          }],
+          isError: true,
+        };
+      }
+    }
+  );
+
+  // --- Tool: context_query ---
+  mcp.tool(
+    'context_query',
+    'Search shared team context using natural language. Returns relevant decisions, conventions, architecture, and insights ranked by semantic similarity. Scope tags are auto-expanded (e.g. querying "auth-service" also matches entries tagged "auth").',
+    {
+      query: z.string().describe('Natural language query'),
+      tiers: z.array(z.enum(['L0', 'L1', 'L2', 'L3'])).optional()
+        .describe('Which tiers to search (default: all non-stale)'),
+      trust_min: z.enum(['authoritative', 'consensus', 'individual', 'tentative']).optional()
+        .describe('Minimum trust level to include'),
+      scope: z.array(z.string()).optional()
+        .describe('Filter to specific modules/features (auto-expanded with aliases)'),
+      since: z.string().optional()
+        .describe('Only entries after this ISO datetime'),
+      limit: z.number().optional()
+        .describe('Max results (default: 10)'),
+    },
+    async (params) => {
+      try {
+        const results = await queryContext({
+          query: params.query,
+          tiers: params.tiers as Tier[] | undefined,
+          trust_min: params.trust_min as Trust | undefined,
+          scope: params.scope,
+          since: params.since,
+          limit: params.limit,
+        });
+
+        if (results.length === 0) {
+          return {
+            content: [{
+              type: 'text' as const,
+              text: 'No matching context found.',
+            }],
+          };
+        }
+
+        const formatted = results.map((r, i) => {
+          return `### ${i + 1}. [${r.tier}/${r.trust}] ${r.summary}
+**Kind:** ${r.kind} | **Scope:** ${(r.scope || []).join(', ') || 'none'} | **Author:** ${r.author}
+**CID:** ${r.cid} | **Recorded:** ${r.occurred_at}
+
+${r.content}`;
+        }).join('\n\n---\n\n');
+
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `Found ${results.length} results:\n\n${formatted}`,
+          }],
+        };
+      } catch (err) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `Error querying context: ${(err as Error).message}`,
+          }],
+          isError: true,
+        };
+      }
+    }
+  );
+
+  // --- Tool: context_update ---
+  mcp.tool(
+    'context_update',
+    'Modify existing context: promote or demote trust level, mark as stale, supersede with newer context, or expire. Use this to curate shared context quality over time.',
+    {
+      target: z.string().describe('CID of the context node to update'),
+      action: z.enum(['promote', 'demote', 'stale', 'supersede', 'expire'])
+        .describe('What to do: promote/demote trust, mark stale, supersede, or expire'),
+      new_trust: z.enum(['authoritative', 'consensus', 'individual', 'tentative']).optional()
+        .describe('Explicit new trust level (for promote/demote)'),
+      reason: z.string().optional()
+        .describe('Why this update is being made'),
+      superseded_by: z.string().optional()
+        .describe('CID of the node that replaces this one (required for supersede action)'),
+      author: z.string()
+        .describe('Who is making this update'),
+    },
+    async (params) => {
+      try {
+        const result = await updateContext({
+          target: params.target,
+          action: params.action as UpdateAction,
+          new_trust: params.new_trust as Trust | undefined,
+          reason: params.reason,
+          superseded_by: params.superseded_by,
+          author: params.author,
+        });
+
+        return {
+          content: [{
+            type: 'text' as const,
+            text: result.success ? result.message : `Failed: ${result.message}`,
+          }],
+          isError: !result.success,
+        };
+      } catch (err) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `Error updating context: ${(err as Error).message}`,
+          }],
+          isError: true,
+        };
+      }
+    }
+  );
+
+  // --- Tool: context_conflicts ---
+  mcp.tool(
+    'context_conflicts',
+    'Surface unresolved contradictions in shared context. Shows pairs of context entries that are semantically similar but potentially contradictory. Can also resolve conflicts or scan for missed conflicts retroactively.',
+    {
+      action: z.enum(['list', 'resolve', 'scan']).optional()
+        .describe('list (default) to see conflicts, resolve to fix one, scan to find missed conflicts retroactively'),
+      scope: z.array(z.string()).optional()
+        .describe('Filter conflicts to specific modules/features'),
+      include_resolved: z.boolean().optional()
+        .describe('Include conflicts where one side is already stale (default: false)'),
+      keep: z.string().optional()
+        .describe('CID of the node to keep (for resolve action)'),
+      discard: z.string().optional()
+        .describe('CID of the node to discard (for resolve action)'),
+      reason: z.string().optional()
+        .describe('Why this resolution was chosen'),
+      author: z.string().optional()
+        .describe('Who is resolving the conflict'),
+    },
+    async (params) => {
+      try {
+        const action = params.action || 'list';
+
+        if (action === 'resolve') {
+          if (!params.keep || !params.discard || !params.author) {
+            return {
+              content: [{
+                type: 'text' as const,
+                text: 'To resolve a conflict, provide: keep (CID to keep), discard (CID to discard), and author.',
+              }],
+              isError: true,
+            };
+          }
+
+          const result = await resolveConflict({
+            keep: params.keep,
+            discard: params.discard,
+            reason: params.reason,
+            author: params.author,
+          });
+
+          return {
+            content: [{ type: 'text' as const, text: result.message }],
+            isError: !result.success,
+          };
+        }
+
+        if (action === 'scan') {
+          const result = await scanConflicts();
+
+          if (result.found === 0) {
+            return {
+              content: [{
+                type: 'text' as const,
+                text: 'Scan complete. No new conflicts found.',
+              }],
+            };
+          }
+
+          let text = `Scan complete. Found ${result.found} new conflict(s):\n\n`;
+          for (const pair of result.pairs) {
+            text += `- "${pair.node_a.summary}" vs "${pair.node_b.summary}" (similarity: ${pair.similarity.toFixed(3)})\n`;
+          }
+          text += `\nUse context_conflicts with action "list" to see full details.`;
+
+          return {
+            content: [{ type: 'text' as const, text }],
+          };
+        }
+
+        // List conflicts
+        const { conflicts } = await getConflicts({
+          scope: params.scope,
+          include_resolved: params.include_resolved,
+        });
+
+        if (conflicts.length === 0) {
+          return {
+            content: [{
+              type: 'text' as const,
+              text: 'No unresolved conflicts found.',
+            }],
+          };
+        }
+
+        let text = `## ${conflicts.length} Unresolved Conflict(s)\n\n`;
+
+        for (let i = 0; i < conflicts.length; i++) {
+          const c = conflicts[i];
+          const label = c.is_duplicate ? '🔄 Potential Duplicate' : '⚠️ Potential Contradiction';
+
+          text += `### ${i + 1}. ${label} (similarity: ${c.similarity.toFixed(3)})\n\n`;
+          text += `**Entry A** — CID: ${c.node_a.cid}\n`;
+          text += `- Trust: ${c.node_a.trust} | Tier: ${c.node_a.tier} | Author: ${c.node_a.author}\n`;
+          text += `- Scope: ${(c.node_a.scope || []).join(', ')}\n`;
+          text += `- Content: ${c.node_a.content}\n\n`;
+          text += `**Entry B** — CID: ${c.node_b.cid}\n`;
+          text += `- Trust: ${c.node_b.trust} | Tier: ${c.node_b.tier} | Author: ${c.node_b.author}\n`;
+          text += `- Scope: ${(c.node_b.scope || []).join(', ')}\n`;
+          text += `- Content: ${c.node_b.content}\n\n`;
+          text += `To resolve: use context_conflicts with action "resolve", keep=<CID>, discard=<CID>\n`;
+          text += `---\n\n`;
+        }
+
+        return {
+          content: [{ type: 'text' as const, text }],
+        };
+      } catch (err) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `Error with conflicts: ${(err as Error).message}`,
+          }],
+          isError: true,
+        };
+      }
+    }
+  );
+
+  // --- Tool: context_status ---
+  mcp.tool(
+    'context_status',
+    'See what other agents are currently working on and what decisions were made recently. Useful at the start of a work session to understand team state.',
+    {
+      scope: z.array(z.string()).optional()
+        .describe('Filter to specific modules/features (auto-expanded with aliases)'),
+    },
+    async (params) => {
+      try {
+        const status = await getStatus({ scope: params.scope });
+
+        let text = '## Active Work (L2)\n\n';
+        if (status.active_work.length === 0) {
+          text += 'No active work items.\n';
+        } else {
+          for (const item of status.active_work) {
+            text += `- **${item.summary}** (by ${item.author}, scope: ${(item.scope || []).join(', ')})\n  ${item.content.substring(0, 200)}${item.content.length > 200 ? '...' : ''}\n\n`;
+          }
+        }
+
+        text += '\n## Recent Decisions (L1, last 24h)\n\n';
+        if (status.recent_decisions.length === 0) {
+          text += 'No recent decisions.\n';
+        } else {
+          for (const item of status.recent_decisions) {
+            text += `- **${item.summary}** (by ${item.author}, scope: ${(item.scope || []).join(', ')})\n  ${item.content.substring(0, 200)}${item.content.length > 200 ? '...' : ''}\n\n`;
+          }
+        }
+
+        return {
+          content: [{ type: 'text' as const, text }],
+        };
+      } catch (err) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `Error fetching status: ${(err as Error).message}`,
+          }],
+          isError: true,
+        };
+      }
+    }
+  );
+
+  // --- Tool: context_init ---
+  mcp.tool(
+    'context_init',
+    'Initialize a new agent session with relevant shared context. Call this at the start of every session to load architecture, recent decisions, active work, and unresolved conflicts.',
+    {
+      scope: z.array(z.string()).optional()
+        .describe('What the engineer plans to work on (auto-expanded with aliases)'),
+      max_tokens: z.number().optional()
+        .describe('Token budget for context (default: 4000)'),
+    },
+    async (params) => {
+      try {
+        const session = await initSession({
+          scope: params.scope,
+          max_tokens: params.max_tokens,
+        });
+
+        let text = '# Shared Context — Session Init\n\n';
+
+        text += '## Architecture (L0)\n\n';
+        if (session.architecture.length === 0) {
+          text += 'No architecture context recorded yet.\n';
+        } else {
+          for (const item of session.architecture) {
+            text += `### ${item.summary}\n${item.content}\n\n`;
+          }
+        }
+
+        text += '## Recent Decisions (L1)\n\n';
+        if (session.recent_decisions.length === 0) {
+          text += 'No recent decisions.\n';
+        } else {
+          for (const item of session.recent_decisions) {
+            text += `- **${item.summary}** (${item.author}): ${item.content.substring(0, 300)}\n\n`;
+          }
+        }
+
+        text += '## Active Work by Others (L2)\n\n';
+        if (session.active_work.length === 0) {
+          text += 'No active work items.\n';
+        } else {
+          for (const item of session.active_work) {
+            text += `- **${item.author}** is working on: ${item.summary}\n`;
+          }
+        }
+
+        if (session.conflicts.length > 0) {
+          text += `\n## ⚠️ Unresolved Conflicts (${session.conflicts.length})\n\n`;
+          for (const conflict of session.conflicts) {
+            text += `- **${conflict.node_a.summary || conflict.node_a.cid}** vs **${conflict.node_b.summary || conflict.node_b.cid}** (similarity: ${conflict.similarity.toFixed(3)})\n`;
+            text += `  Use context_conflicts to review and resolve.\n`;
+          }
+        }
+
+        return {
+          content: [{ type: 'text' as const, text }],
+        };
+      } catch (err) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `Error initializing session: ${(err as Error).message}`,
+          }],
+          isError: true,
+        };
+      }
+    }
+  );
+
+  return mcp;
+}
+
+// --- HTTP Server with Streamable HTTP Transport ---
+async function main() {
+  // Initialize SurrealDB schema
+  await initSchema();
+
+  // Track transports by session ID for session reuse
+  const transports = new Map<string, StreamableHTTPServerTransport>();
+
+  const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    // CORS headers for LAN access
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, DELETE');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Mcp-Session-Id');
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    // Health check endpoint
+    if (req.url === '/health' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', version: '0.2.0' }));
+      return;
+    }
+
+    // MCP endpoint
+    if (req.url === '/mcp') {
+      const sessionId = req.headers['mcp-session-id'] as string | undefined;
+
+      // Reuse existing session if we have it
+      if (sessionId && transports.has(sessionId)) {
+        const transport = transports.get(sessionId)!;
+        await transport.handleRequest(req, res);
+        return;
+      }
+
+      if (req.method === 'POST') {
+        // New session (or unknown session ID after restart) — create fresh
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => crypto.randomUUID(),
+        });
+
+        const server = createMcpServer();
+
+        transport.onclose = () => {
+          const sid = (transport as any).sessionId;
+          if (sid) transports.delete(sid);
+          server.close().catch(() => {});
+        };
+
+        await server.connect(transport);
+        await transport.handleRequest(req, res);
+
+        const sid = (transport as any).sessionId;
+        if (sid) {
+          transports.set(sid, transport);
+        }
+        return;
+      }
+
+      // GET or DELETE without valid session
+      if (req.method === 'GET' || req.method === 'DELETE') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid or missing session' }));
+        return;
+      }
+
+      res.writeHead(405);
+      res.end('Method not allowed');
+      return;
+    }
+
+    res.writeHead(404);
+    res.end('Not found');
+  });
+
+  httpServer.listen(PORT, HOST, () => {
+    console.log(`\n🧠 Shared Context Layer MCP Server v0.2.0`);
+    console.log(`   Listening on http://${HOST}:${PORT}`);
+    console.log(`   MCP endpoint: http://${HOST}:${PORT}/mcp`);
+    console.log(`   Health check: http://${HOST}:${PORT}/health`);
+    console.log(`\n   Tools: context_record, context_query, context_status, context_init, context_update, context_conflicts`);
+    console.log(`   Conflict threshold: 0.80 | Duplicate threshold: 0.95`);
+    console.log(`   SurrealDB: ${process.env.SURREAL_URL || 'http://127.0.0.1:8000'}`);
+    console.log(`   Ollama: ${process.env.OLLAMA_URL || 'http://127.0.0.1:11434'}`);
+  });
+
+  // Graceful shutdown
+  process.on('SIGINT', () => {
+    console.log('\nShutting down...');
+    for (const transport of transports.values()) {
+      transport.close?.();
+    }
+    httpServer.close();
+    process.exit(0);
+  });
+}
+
+main().catch(err => {
+  console.error('Failed to start SCL server:', err);
+  process.exit(1);
+});
