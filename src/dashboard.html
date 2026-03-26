@@ -1,0 +1,802 @@
+<!DOCTYPE html>
+<html lang="en" style="color-scheme: dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SCL Dashboard</title>
+  <style>
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+
+    :root {
+      --bg-primary: #0a0a0c;
+      --bg-card: #141418;
+      --bg-card-hover: #1a1a20;
+      --border: #2a2a32;
+      --text-primary: #e8e8ec;
+      --text-secondary: #8a8a96;
+      --text-dim: #5a5a66;
+
+      /* Distinct, high-contrast palette — no two colors close together */
+      --accent-blue: #4d9fff;
+      --accent-green: #34d399;
+      --accent-amber: #f59e0b;
+      --accent-red: #ef4444;
+      --accent-purple: #a78bfa;
+      --accent-cyan: #22d3ee;
+      --accent-pink: #f472b6;
+
+      /* Tier colors */
+      --tier-l0: #ef4444;
+      --tier-l1: #f59e0b;
+      --tier-l2: #4d9fff;
+      --tier-l3: #8a8a96;
+
+      /* Trust badge colors */
+      --trust-authoritative: #34d399;
+      --trust-consensus: #f59e0b;
+      --trust-individual: #4d9fff;
+      --trust-tentative: #8a8a96;
+      --trust-stale: #5a5a66;
+
+      --font-mono: 'SF Mono', 'Fira Code', 'Cascadia Code', monospace;
+      --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      --radius: 8px;
+    }
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      padding: 24px;
+    }
+
+    /* Header */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 24px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .header h1 {
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+
+    .header-status {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent-green);
+      display: inline-block;
+    }
+
+    .status-dot.offline { background: var(--accent-red); }
+
+    #refresh-timer {
+      font-variant-numeric: tabular-nums;
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    /* Grid layout */
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+    }
+
+    .grid .full-width {
+      grid-column: 1 / -1;
+    }
+
+    /* Cards */
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .card-title {
+      font-size: 13px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .card-title .indicator {
+      width: 10px;
+      height: 10px;
+      border-radius: 2px;
+    }
+
+    .card-count {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-secondary);
+      background: var(--bg-primary);
+      padding: 2px 8px;
+      border-radius: 10px;
+    }
+
+    .card-body {
+      padding: 0;
+      max-height: 380px;
+      overflow-y: auto;
+    }
+
+    .card-body::-webkit-scrollbar {
+      width: 4px;
+    }
+
+    .card-body::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    .card-body::-webkit-scrollbar-thumb {
+      background: var(--border);
+      border-radius: 2px;
+    }
+
+    .empty-state {
+      padding: 32px 18px;
+      text-align: center;
+      color: var(--text-dim);
+      font-size: 13px;
+    }
+
+    /* Timeline entries */
+    .timeline-entry {
+      display: flex;
+      gap: 14px;
+      padding: 12px 18px;
+      border-bottom: 1px solid var(--border);
+      transition: background-color 0.15s ease;
+    }
+
+    .timeline-entry:last-child { border-bottom: none; }
+    .timeline-entry:hover { background: var(--bg-card-hover); }
+
+    .timeline-tier {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 3px;
+      white-space: nowrap;
+      height: fit-content;
+      margin-top: 2px;
+    }
+
+    .tier-L0 { background: var(--tier-l0); color: #fff; }
+    .tier-L1 { background: var(--tier-l1); color: #000; }
+    .tier-L2 { background: var(--tier-l2); color: #fff; }
+    .tier-L3 { background: var(--bg-primary); color: var(--tier-l3); border: 1px solid var(--border); }
+
+    .timeline-content {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .timeline-summary {
+      font-size: 13px;
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .timeline-meta {
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .timeline-meta span {
+      white-space: nowrap;
+    }
+
+    .timeline-time {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-dim);
+      white-space: nowrap;
+      margin-top: 3px;
+    }
+
+    /* Trust badge */
+    .trust-badge {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 4px;
+    }
+
+    .trust-authoritative { background: var(--trust-authoritative); }
+    .trust-consensus { background: var(--trust-consensus); }
+    .trust-individual { background: var(--trust-individual); }
+    .trust-tentative { background: var(--trust-tentative); }
+    .trust-stale { background: var(--trust-stale); }
+
+    /* Conflicts */
+    .conflict-entry {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .conflict-entry:last-child { border-bottom: none; }
+
+    .conflict-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+    }
+
+    .conflict-type {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      padding: 2px 8px;
+      border-radius: 3px;
+    }
+
+    .conflict-type.contradiction {
+      background: rgba(239, 68, 68, 0.15);
+      color: var(--accent-red);
+    }
+
+    .conflict-type.duplicate {
+      background: rgba(245, 158, 11, 0.15);
+      color: var(--accent-amber);
+    }
+
+    .conflict-age {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .conflict-age.old {
+      color: var(--accent-red);
+      font-weight: 600;
+    }
+
+    .conflict-pair {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .conflict-node {
+      font-size: 12px;
+      color: var(--text-secondary);
+      padding: 8px 10px;
+      background: var(--bg-primary);
+      border-radius: 4px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .conflict-vs {
+      font-size: 11px;
+      color: var(--text-dim);
+      font-weight: 600;
+    }
+
+    .conflict-similarity {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-dim);
+      text-align: center;
+      margin-top: 6px;
+    }
+
+    /* Signals table */
+    .signals-table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+
+    .signals-table th {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-dim);
+      padding: 10px 14px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      background: var(--bg-card);
+    }
+
+    .signals-table th.num {
+      text-align: right;
+    }
+
+    .signals-table td {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+
+    .signals-table td.num {
+      text-align: right;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 13px;
+    }
+
+    .signals-table tr:last-child td { border-bottom: none; }
+    .signals-table tr:hover td { background: var(--bg-card-hover); }
+
+    .endorsement-bar {
+      display: inline-block;
+      height: 6px;
+      border-radius: 3px;
+      min-width: 4px;
+    }
+
+    .endorsement-high { background: var(--accent-green); }
+    .endorsement-mid { background: var(--accent-amber); }
+    .endorsement-low { background: var(--accent-red); }
+
+    /* Agent activity */
+    .agent-entry {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 12px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .agent-entry:last-child { border-bottom: none; }
+
+    .agent-avatar {
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 14px;
+      flex-shrink: 0;
+    }
+
+    .agent-info {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .agent-name {
+      font-weight: 600;
+      font-size: 13px;
+    }
+
+    .agent-scopes {
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+    }
+
+    .agent-scopes .scope-tag {
+      display: inline-block;
+      background: var(--bg-primary);
+      border: 1px solid var(--border);
+      padding: 1px 6px;
+      border-radius: 3px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      margin-right: 4px;
+      margin-top: 2px;
+    }
+
+    .agent-stats {
+      text-align: right;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .agent-count {
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--accent-blue);
+    }
+
+    .agent-label {
+      font-size: 11px;
+      color: var(--text-dim);
+    }
+
+    /* Responsive */
+    @media (max-width: 900px) {
+      .grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+
+<header class="header">
+  <h1>Shared Context Layer</h1>
+  <div class="header-status">
+    <span id="refresh-timer">30s</span>
+    <span class="status-dot" id="status-dot" aria-label="Server status: online"></span>
+    <span id="status-text">Connected</span>
+  </div>
+</header>
+
+<div class="grid">
+
+  <!-- Timeline -->
+  <div class="card full-width">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-blue)"></span>
+        Timeline
+      </div>
+      <span class="card-count" id="timeline-count">0</span>
+    </div>
+    <div class="card-body" id="timeline-body" role="list" aria-label="Recent context entries">
+      <div class="empty-state">Loading&hellip;</div>
+    </div>
+  </div>
+
+  <!-- Conflicts -->
+  <div class="card">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-red)"></span>
+        Active Conflicts
+      </div>
+      <span class="card-count" id="conflicts-count">0</span>
+    </div>
+    <div class="card-body" id="conflicts-body" role="list" aria-label="Unresolved conflicts">
+      <div class="empty-state">Loading&hellip;</div>
+    </div>
+  </div>
+
+  <!-- Agent Activity -->
+  <div class="card">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-purple)"></span>
+        Agent Activity
+      </div>
+      <span class="card-count" id="agents-count">0</span>
+    </div>
+    <div class="card-body" id="agents-body" role="list" aria-label="Active agents">
+      <div class="empty-state">Loading&hellip;</div>
+    </div>
+  </div>
+
+  <!-- Voting Signals -->
+  <div class="card full-width">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-green)"></span>
+        Voting Signals
+      </div>
+      <span class="card-count" id="signals-count">0</span>
+    </div>
+    <div class="card-body" id="signals-body" aria-label="Voting signal analysis">
+      <div class="empty-state">Loading&hellip;</div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+const BASE = window.location.origin;
+const REFRESH_INTERVAL = 30;
+let countdown = REFRESH_INTERVAL;
+let serverOnline = true;
+
+// Agent color palette — deterministic per agent name
+const AGENT_COLORS = [
+  '#4d9fff', '#34d399', '#f59e0b', '#a78bfa',
+  '#f472b6', '#22d3ee', '#ef4444', '#84cc16',
+];
+
+function agentColor(name) {
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) {
+    hash = ((hash << 5) - hash) + name.charCodeAt(i);
+    hash |= 0;
+  }
+  return AGENT_COLORS[Math.abs(hash) % AGENT_COLORS.length];
+}
+
+function agentInitials(name) {
+  const parts = name.replace(/[^a-zA-Z0-9 -]/g, '').split(/[\s-]+/);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return name.substring(0, 2).toUpperCase();
+}
+
+function timeAgo(dateStr) {
+  if (!dateStr) return '';
+  const date = new Date(dateStr);
+  const now = new Date();
+  const seconds = Math.floor((now - date) / 1000);
+  if (seconds < 60) return 'just now';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
+}
+
+function escapeHtml(str) {
+  const div = document.createElement('div');
+  div.textContent = str || '';
+  return div.innerHTML;
+}
+
+async function fetchJson(path) {
+  const res = await fetch(`${BASE}${path}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+// --- Render functions ---
+
+function renderTimeline(entries) {
+  const el = document.getElementById('timeline-body');
+  document.getElementById('timeline-count').textContent = entries.length;
+
+  if (entries.length === 0) {
+    el.innerHTML = '<div class="empty-state">No context entries yet</div>';
+    return;
+  }
+
+  el.innerHTML = entries.map(e => `
+    <div class="timeline-entry" role="listitem">
+      <span class="timeline-tier tier-${escapeHtml(e.tier)}">${escapeHtml(e.tier)}</span>
+      <div class="timeline-content">
+        <div class="timeline-summary">
+          <span class="trust-badge trust-${escapeHtml(e.trust)}" title="${escapeHtml(e.trust)}"></span>
+          ${escapeHtml(e.summary || e.content?.substring(0, 80))}
+        </div>
+        <div class="timeline-meta">
+          <span>${escapeHtml(e.kind)}</span>
+          <span>${escapeHtml(e.author)}</span>
+          <span>${(e.scope || []).map(s => escapeHtml(s)).join(', ') || 'no scope'}</span>
+        </div>
+      </div>
+      <div class="timeline-time">${timeAgo(e.occurred_at)}</div>
+    </div>
+  `).join('');
+}
+
+function renderConflicts(conflicts) {
+  const el = document.getElementById('conflicts-body');
+  document.getElementById('conflicts-count').textContent = conflicts.length;
+
+  if (conflicts.length === 0) {
+    el.innerHTML = '<div class="empty-state">No unresolved conflicts</div>';
+    return;
+  }
+
+  el.innerHTML = conflicts.map(c => {
+    const isDup = c.is_duplicate;
+    const detected = c.detected_at || c.node_a?.occurred_at || '';
+    const age = timeAgo(detected);
+    const hours = detected ? Math.floor((Date.now() - new Date(detected)) / 3600000) : 0;
+    const ageClass = hours > 24 ? 'old' : '';
+
+    return `
+      <div class="conflict-entry" role="listitem">
+        <div class="conflict-header">
+          <span class="conflict-type ${isDup ? 'duplicate' : 'contradiction'}">
+            ${isDup ? 'Duplicate' : 'Conflict'}
+          </span>
+          <span class="conflict-age ${ageClass}">${age}</span>
+        </div>
+        <div class="conflict-pair">
+          <div class="conflict-node" title="${escapeHtml(c.node_a?.content)}">
+            ${escapeHtml(c.node_a?.summary || c.node_a?.cid)}
+          </div>
+          <span class="conflict-vs">vs</span>
+          <div class="conflict-node" title="${escapeHtml(c.node_b?.content)}">
+            ${escapeHtml(c.node_b?.summary || c.node_b?.cid)}
+          </div>
+        </div>
+        <div class="conflict-similarity">similarity: ${(c.similarity || 0).toFixed(3)}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderSignals(signals) {
+  const el = document.getElementById('signals-body');
+  document.getElementById('signals-count').textContent = signals.length;
+
+  if (signals.length === 0) {
+    el.innerHTML = '<div class="empty-state">No voting signals yet &mdash; views accumulate as agents use context_init</div>';
+    return;
+  }
+
+  const maxViews = Math.max(...signals.map(s => s.total_views), 1);
+
+  el.innerHTML = `
+    <table class="signals-table" role="table">
+      <thead>
+        <tr>
+          <th>Node</th>
+          <th>Trust</th>
+          <th class="num">Views</th>
+          <th class="num">Agents</th>
+          <th>Endorsement</th>
+          <th class="num">Stale</th>
+          <th class="num">Super</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${signals.map(s => {
+          const rate = s.total_views > 0 ? (s.endorsements / s.total_views) : 0;
+          const barWidth = Math.max(4, Math.round((s.total_views / maxViews) * 60));
+          const barClass = rate >= 0.8 ? 'endorsement-high' : rate >= 0.5 ? 'endorsement-mid' : 'endorsement-low';
+          return `
+            <tr>
+              <td title="${escapeHtml(s.summary)}">
+                <span class="trust-badge trust-${escapeHtml(s.trust)}"></span>
+                ${escapeHtml((s.summary || '').substring(0, 50))}${(s.summary || '').length > 50 ? '&hellip;' : ''}
+              </td>
+              <td>${escapeHtml(s.trust)}</td>
+              <td class="num">${s.total_views}</td>
+              <td class="num">${s.unique_agents}</td>
+              <td>
+                <span class="endorsement-bar ${barClass}" style="width: ${barWidth}px" title="${Math.round(rate * 100)}% endorsement"></span>
+                <span style="font-size: 12px; color: var(--text-secondary); margin-left: 6px">${Math.round(rate * 100)}%</span>
+              </td>
+              <td class="num">${s.stales}</td>
+              <td class="num">${s.supersedes}</td>
+            </tr>
+          `;
+        }).join('')}
+      </tbody>
+    </table>
+  `;
+}
+
+function renderAgents(entries) {
+  const el = document.getElementById('agents-body');
+
+  // Aggregate agent activity from timeline entries
+  const agents = new Map();
+  for (const e of entries) {
+    const name = e.author || 'unknown';
+    if (!agents.has(name)) {
+      agents.set(name, { name, count: 0, scopes: new Set(), lastSeen: '' });
+    }
+    const a = agents.get(name);
+    a.count++;
+    (e.scope || []).forEach(s => a.scopes.add(s));
+    if (!a.lastSeen || new Date(e.occurred_at) > new Date(a.lastSeen)) {
+      a.lastSeen = e.occurred_at;
+    }
+  }
+
+  const sorted = [...agents.values()].sort((a, b) =>
+    new Date(b.lastSeen) - new Date(a.lastSeen)
+  );
+
+  document.getElementById('agents-count').textContent = sorted.length;
+
+  if (sorted.length === 0) {
+    el.innerHTML = '<div class="empty-state">No agent activity yet</div>';
+    return;
+  }
+
+  el.innerHTML = sorted.map(a => {
+    const color = agentColor(a.name);
+    const scopeTags = [...a.scopes].slice(0, 5).map(s =>
+      `<span class="scope-tag">${escapeHtml(s)}</span>`
+    ).join('');
+    const moreScopes = a.scopes.size > 5 ? `<span class="scope-tag">+${a.scopes.size - 5}</span>` : '';
+
+    return `
+      <div class="agent-entry" role="listitem">
+        <div class="agent-avatar" style="background: ${color}22; color: ${color}; border: 2px solid ${color}44">
+          ${agentInitials(a.name)}
+        </div>
+        <div class="agent-info">
+          <div class="agent-name">${escapeHtml(a.name)}</div>
+          <div class="agent-scopes">${scopeTags}${moreScopes}</div>
+        </div>
+        <div class="agent-stats">
+          <div class="agent-count">${a.count}</div>
+          <div class="agent-label">${timeAgo(a.lastSeen)}</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+// --- Data fetching ---
+
+async function refresh() {
+  try {
+    const [logData, conflictData, signalData] = await Promise.all([
+      fetchJson('/api/log?limit=15'),
+      fetchJson('/api/conflicts'),
+      fetchJson('/api/signals?limit=15'),
+    ]);
+
+    renderTimeline(logData.entries || []);
+    renderConflicts(conflictData.conflicts || []);
+    renderSignals(signalData.signals || []);
+    renderAgents(logData.entries || []);
+
+    if (!serverOnline) {
+      serverOnline = true;
+      document.getElementById('status-dot').classList.remove('offline');
+      document.getElementById('status-text').textContent = 'Connected';
+    }
+  } catch (err) {
+    serverOnline = false;
+    document.getElementById('status-dot').classList.add('offline');
+    document.getElementById('status-text').textContent = 'Disconnected';
+  }
+
+  countdown = REFRESH_INTERVAL;
+}
+
+// Countdown timer
+setInterval(() => {
+  countdown--;
+  document.getElementById('refresh-timer').textContent = `${countdown}s`;
+  if (countdown <= 0) {
+    refresh();
+  }
+}, 1000);
+
+// Initial load
+refresh();
+</script>
+</body>
+</html>

@@ -491,6 +491,22 @@ async function main() {
       return;
     }
 
+    // Dashboard — serve static HTML
+    if ((req.url === '/' || req.url === '/dashboard') && req.method === 'GET') {
+      const fs = await import('fs/promises');
+      const path = await import('path');
+      const dashboardPath = path.join(import.meta.dirname, 'dashboard.html');
+      try {
+        const html = await fs.readFile(dashboardPath, 'utf-8');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(html);
+      } catch {
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end('Dashboard not found');
+      }
+      return;
+    }
+
     // REST API — JSON endpoints for git hooks, scripts, and CLI
     if (req.url?.startsWith('/api/')) {
       // Parse JSON body for POST/DELETE
