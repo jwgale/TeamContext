@@ -1097,29 +1097,50 @@ export async function getVotingSignals(opts?: {
   const db = await getDb();
   const limit = opts?.limit || 20;
 
-  // Get view counts grouped by node
-  const [views] = await db.query<[any[]]>(
-    `SELECT node_cid,
-            count() AS total_views,
-            array::distinct(agent) AS agents,
-            count(action_taken = NONE OR action_taken = NULL) AS endorsements,
-            count(action_taken = 'supersede') AS supersedes,
-            count(action_taken = 'stale') AS stales
-     FROM context_view
-     GROUP BY node_cid
-     ORDER BY total_views DESC
-     LIMIT $limit`,
-    { limit }
+  // Get all views and aggregate in-memory (SurrealDB GROUP BY has limited conditional counting)
+  const [allViews] = await db.query<[any[]]>(
+    `SELECT node_cid, agent, action_taken FROM context_view ORDER BY viewed_at DESC LIMIT 5000`
   );
 
-  if (!views || views.length === 0) return [];
+  if (!allViews || allViews.length === 0) return [];
+
+  // Aggregate per node
+  const nodeStats = new Map<string, {
+    total_views: number;
+    agents: Set<string>;
+    endorsements: number;
+    supersedes: number;
+    stales: number;
+  }>();
+
+  for (const v of allViews) {
+    const cid = v.node_cid;
+    if (!nodeStats.has(cid)) {
+      nodeStats.set(cid, { total_views: 0, agents: new Set(), endorsements: 0, supersedes: 0, stales: 0 });
+    }
+    const stats = nodeStats.get(cid)!;
+    stats.total_views++;
+    stats.agents.add(v.agent);
+    if (!v.action_taken) {
+      stats.endorsements++;
+    } else if (v.action_taken === 'supersede') {
+      stats.supersedes++;
+    } else if (v.action_taken === 'stale') {
+      stats.stales++;
+    }
+  }
+
+  // Sort by total views, limit
+  const sorted = [...nodeStats.entries()]
+    .sort((a, b) => b[1].total_views - a[1].total_views)
+    .slice(0, limit);
 
   // Enrich with node data
   const results = [];
-  for (const v of views) {
+  for (const [cid, stats] of sorted) {
     const [nodes] = await db.query<[ContextNode[]]>(
       `SELECT * FROM context_node WHERE cid = $cid`,
-      { cid: v.node_cid }
+      { cid }
     );
     if (nodes && nodes.length > 0) {
       const node = nodes[0];
@@ -1127,11 +1148,11 @@ export async function getVotingSignals(opts?: {
         cid: node.cid,
         summary: node.summary || node.content?.substring(0, 80) || '',
         trust: node.trust,
-        total_views: v.total_views || 0,
-        unique_agents: (v.agents || []).length,
-        endorsements: v.endorsements || 0,
-        supersedes: v.supersedes || 0,
-        stales: v.stales || 0,
+        total_views: stats.total_views,
+        unique_agents: stats.agents.size,
+        endorsements: stats.endorsements,
+        supersedes: stats.supersedes,
+        stales: stats.stales,
       });
     }
   }

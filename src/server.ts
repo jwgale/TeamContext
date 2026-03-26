@@ -393,12 +393,16 @@ ${r.content}`;
         .describe('What the engineer plans to work on (auto-expanded with aliases)'),
       max_tokens: z.number().optional()
         .describe('Token budget for context (default: 4000)'),
+      agent: z.string().optional()
+        .describe('Identity of the agent/engineer starting this session'),
     },
     async (params) => {
       try {
         const session = await initSession({
           scope: params.scope,
           max_tokens: params.max_tokens,
+          agent: params.agent || 'unknown',
+          session_id: `mcp-${Date.now()}`,
         });
 
         let text = '# Shared Context — Session Init\n\n';
