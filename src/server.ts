@@ -78,6 +78,13 @@ function createMcpServer(): McpServer {
 
         let response = `Context recorded. CID: ${result.cid}`;
 
+        if (result.warnings && result.warnings.length > 0) {
+          response += `\n\n⚠️ ${result.warnings.length} warning(s):\n`;
+          for (const w of result.warnings) {
+            response += `- ${w}\n`;
+          }
+        }
+
         if (result.conflicts.length > 0) {
           response += `\n\n⚠️ ${result.conflicts.length} potential conflict(s) detected:\n`;
           for (const c of result.conflicts) {
@@ -497,7 +504,12 @@ async function main() {
           if (req.url === '/api/record') {
             const result = await recordContext(payload);
             res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: true, cid: result.cid, conflicts: result.conflicts.length }));
+            res.end(JSON.stringify({
+              ok: true,
+              cid: result.cid,
+              conflicts: result.conflicts.length,
+              warnings: result.warnings || [],
+            }));
           } else if (req.url === '/api/query') {
             const results = await queryContext(payload);
             res.writeHead(200, { 'Content-Type': 'application/json' });

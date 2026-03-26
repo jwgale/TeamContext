@@ -2,27 +2,48 @@
 
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://127.0.0.1:11434';
 const EMBED_MODEL = process.env.EMBED_MODEL || 'mxbai-embed-large';
+const EMBED_TIMEOUT_MS = 30000; // 30 second timeout for embedding generation
 
 export async function generateEmbedding(text: string): Promise<number[]> {
-  const response = await fetch(`${OLLAMA_URL}/api/embed`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: EMBED_MODEL,
-      input: text,
-    }),
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), EMBED_TIMEOUT_MS);
 
-  if (!response.ok) {
-    throw new Error(`Ollama embedding failed: ${response.status} ${await response.text()}`);
+  try {
+    const response = await fetch(`${OLLAMA_URL}/api/embed`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: EMBED_MODEL,
+        input: text,
+      }),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      const body = await response.text().catch(() => 'unknown');
+      throw new Error(`Ollama embedding failed: ${response.status} ${body}`);
+    }
+
+    const data = await response.json() as { embeddings: number[][] };
+
+    if (!data.embeddings || !data.embeddings[0] || data.embeddings[0].length === 0) {
+      throw new Error('Ollama returned empty embedding');
+    }
+
+    return data.embeddings[0];
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') {
+      throw new Error(`Embedding generation timed out after ${EMBED_TIMEOUT_MS}ms`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeout);
   }
-
-  const data = await response.json() as { embeddings: number[][] };
-  return data.embeddings[0];
 }
 
 export function cosineSimilarity(a: number[], b: number[]): number {
-  if (a.length !== b.length) throw new Error('Vectors must have same dimensions');
+  if (a.length === 0 || b.length === 0) return 0;
+  if (a.length !== b.length) return 0; // Dimension mismatch — return 0 instead of throwing
 
   let dotProduct = 0;
   let normA = 0;

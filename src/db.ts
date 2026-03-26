@@ -6,6 +6,9 @@ const SURREAL_URL = process.env.SURREAL_URL || 'http://127.0.0.1:8000';
 const SURREAL_USER = process.env.SURREAL_USER || 'root';
 const SURREAL_PASS = process.env.SURREAL_PASS || 'root';
 
+const MAX_RETRIES = 3;
+const RETRY_BASE_MS = 500;
+
 let db: Surreal | null = null;
 
 async function createConnection(): Promise<Surreal> {
@@ -23,14 +26,31 @@ export async function getDb(): Promise<Surreal> {
       await db.query('SELECT 1');
       return db;
     } catch {
-      // Connection lost — reconnect
       console.log('SurrealDB connection lost, reconnecting...');
       db = null;
     }
   }
 
-  db = await createConnection();
-  return db;
+  // Retry with exponential backoff
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+    try {
+      db = await createConnection();
+      if (attempt > 0) {
+        console.log(`SurrealDB reconnected after ${attempt + 1} attempts`);
+      }
+      return db;
+    } catch (err) {
+      lastError = err as Error;
+      const delay = RETRY_BASE_MS * Math.pow(2, attempt);
+      console.error(`SurrealDB connection attempt ${attempt + 1}/${MAX_RETRIES} failed: ${lastError.message}`);
+      if (attempt < MAX_RETRIES - 1) {
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+    }
+  }
+
+  throw new Error(`SurrealDB connection failed after ${MAX_RETRIES} attempts: ${lastError?.message}`);
 }
 
 export async function initSchema(): Promise<void> {
@@ -40,19 +60,25 @@ export async function initSchema(): Promise<void> {
     .map(s => s.trim())
     .filter(s => s.length > 0 && !s.startsWith('--'));
 
+  let errors = 0;
   for (const stmt of statements) {
     try {
       await conn.query(stmt);
     } catch (err) {
+      errors++;
       console.error(`Schema statement warning: ${(err as Error).message}`);
     }
   }
-  console.log('Schema initialized');
+  console.log(`Schema initialized (${statements.length} statements, ${errors} warnings)`);
 }
 
 export async function closeDb(): Promise<void> {
   if (db) {
-    await db.close();
+    try {
+      await db.close();
+    } catch {
+      // Ignore close errors
+    }
     db = null;
   }
 }

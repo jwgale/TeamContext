@@ -292,16 +292,58 @@ function generateSummary(content: string): string {
   return firstSentence.substring(0, 117) + '...';
 }
 
-export async function recordContext(input: ContextNodeInput): Promise<{ cid: string; conflicts: ConflictPair[] }> {
+export async function recordContext(input: ContextNodeInput): Promise<{ cid: string; conflicts: ConflictPair[]; warnings: string[] }> {
   const db = await getDb();
   const now = new Date().toISOString();
+  const warnings: string[] = [];
+
+  // --- Input validation ---
+  if (!input.content || input.content.trim().length === 0) {
+    throw new Error('Content is required and cannot be empty');
+  }
+  if (!input.author || input.author.trim().length === 0) {
+    throw new Error('Author is required');
+  }
+  if (input.content.length > 50000) {
+    throw new Error('Content exceeds maximum length of 50,000 characters');
+  }
 
   const tier = input.tier || inferTier(input.kind);
   const trust = inferTrust(tier);
   const cid = computeCid(input.content, input.author, now);
   const summary = generateSummary(input.content);
-  const embedding = await generateEmbedding(input.content);
   const normalizedScope = normalizeScope(input.scope || []);
+
+  // --- L0 scope uniqueness enforcement ---
+  // Stateright model checker proved that without this guard, two agents can
+  // independently create conflicting L0 entries in the same scope.
+  let supersededL0Ids: string[] = [];
+  if (tier === 'L0' && normalizedScope.length > 0) {
+    const expandedScope = expandScopeForQuery(normalizedScope);
+    const [existingL0] = await db.query<[ContextNode[]]>(
+      `SELECT * FROM context_node WHERE tier = 'L0' AND trust != 'stale' AND scope CONTAINSANY $scope`,
+      { scope: expandedScope }
+    );
+    if (existingL0 && existingL0.length > 0) {
+      // Auto-supersede existing L0 nodes in this scope
+      for (const existing of existingL0) {
+        await db.query(`UPDATE $id SET trust = 'stale'`, { id: (existing as any).id });
+        supersededL0Ids.push((existing as any).id);
+        warnings.push(
+          `Auto-superseded existing L0 entry "${existing.summary || existing.cid}" in overlapping scope`
+        );
+      }
+    }
+  }
+
+  // --- Embedding generation with fallback ---
+  let embedding: number[];
+  try {
+    embedding = await generateEmbedding(input.content);
+  } catch (err) {
+    warnings.push(`Embedding generation failed: ${(err as Error).message}. Node recorded without embedding.`);
+    embedding = [];
+  }
 
   // Create the node
   const [created] = await db.query<[ContextNode[]]>(
@@ -337,6 +379,16 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
   );
 
   const nodeId = (created as any)?.[0]?.id;
+
+  // Create supersede edges for auto-superseded L0 nodes
+  if (nodeId && supersededL0Ids.length > 0) {
+    for (const oldId of supersededL0Ids) {
+      await db.query(
+        `RELATE $from->supersedes->$to`,
+        { from: nodeId, to: oldId }
+      );
+    }
+  }
 
   // Create relationship edges
   if (input.relates_to && nodeId) {
@@ -396,7 +448,7 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
     }
   );
 
-  return { cid, conflicts };
+  return { cid, conflicts, warnings };
 }
 
 async function detectConflicts(
@@ -413,18 +465,24 @@ async function detectConflicts(
   let query: string;
   let params: Record<string, unknown>;
 
+  // Bound candidate set to prevent unbounded scans on large databases
+  const CONFLICT_SCAN_LIMIT = 200;
+
   if (scope.length > 0) {
     const expandedScope = expandScopeForQuery(scope);
-    query = `SELECT * FROM context_node WHERE cid != $cid AND scope CONTAINSANY $scope AND trust != 'stale'`;
+    query = `SELECT * FROM context_node WHERE cid != $cid AND scope CONTAINSANY $scope AND trust != 'stale' LIMIT ${CONFLICT_SCAN_LIMIT}`;
     params = { cid: newCid, scope: expandedScope };
   } else {
-    query = `SELECT * FROM context_node WHERE cid != $cid AND trust != 'stale'`;
+    query = `SELECT * FROM context_node WHERE cid != $cid AND trust != 'stale' LIMIT ${CONFLICT_SCAN_LIMIT}`;
     params = { cid: newCid };
   }
 
   const [candidates] = await db.query<[ContextNode[]]>(query, params);
 
   if (!candidates) return conflicts;
+
+  // Skip conflict detection if the new node has no embedding (fallback mode)
+  if (!newEmbedding || newEmbedding.length === 0) return conflicts;
 
   for (const candidate of candidates) {
     if (!candidate.embedding || candidate.embedding.length === 0) continue;
@@ -567,9 +625,20 @@ export async function updateContext(opts: {
   const node = targets[0] as any;
   const now = new Date().toISOString();
 
+  // Guard: cannot modify stale nodes (stale marking is idempotent, promote is explicitly guarded below)
+  if (node.trust === 'stale' && opts.action !== 'promote' && opts.action !== 'stale') {
+    return { success: false, message: `Cannot ${opts.action} a stale node. CID: ${opts.target}` };
+  }
+
   switch (opts.action) {
     case 'promote': {
+      if (node.trust === 'stale') {
+        return { success: false, message: `Cannot promote a stale node. Mark it as non-stale first or create a new entry. CID: ${opts.target}` };
+      }
       const newTrust = opts.new_trust || getNextTrust(node.trust);
+      if (newTrust === node.trust) {
+        return { success: false, message: `${opts.target} is already at ${node.trust} trust level` };
+      }
       await db.query(`UPDATE $id SET trust = $trust`, { id: node.id, trust: newTrust });
       await auditLog(db, 'update_promote', opts.author, [opts.target]);
       return { success: true, message: `Promoted ${opts.target} from ${node.trust} to ${newTrust}` };
@@ -577,12 +646,19 @@ export async function updateContext(opts: {
 
     case 'demote': {
       const newTrust = opts.new_trust || getPrevTrust(node.trust);
+      if (newTrust === node.trust) {
+        return { success: false, message: `${opts.target} is already at ${node.trust} trust level` };
+      }
       await db.query(`UPDATE $id SET trust = $trust`, { id: node.id, trust: newTrust });
       await auditLog(db, 'update_demote', opts.author, [opts.target]);
       return { success: true, message: `Demoted ${opts.target} from ${node.trust} to ${newTrust}` };
     }
 
     case 'stale': {
+      // Idempotent — marking an already-stale node stale is a no-op success
+      if (node.trust === 'stale') {
+        return { success: true, message: `${opts.target} is already stale` };
+      }
       await db.query(`UPDATE $id SET trust = 'stale'`, { id: node.id });
       await auditLog(db, 'update_stale', opts.author, [opts.target]);
       return { success: true, message: `Marked ${opts.target} as stale${opts.reason ? ': ' + opts.reason : ''}` };
@@ -714,15 +790,18 @@ export async function getConflicts(opts?: {
 
 // Retroactive conflict scan — finds conflicts between existing entries
 // that were missed at record time (e.g. due to threshold changes)
-export async function scanConflicts(): Promise<{ found: number; pairs: ConflictPair[] }> {
+// WARNING: O(n²) — bounded to SCAN_LIMIT nodes to prevent OOM on large databases
+const SCAN_LIMIT = 500;
+
+export async function scanConflicts(): Promise<{ found: number; pairs: ConflictPair[]; scanned: number }> {
   const db = await getDb();
   const pairs: ConflictPair[] = [];
 
   const [nodes] = await db.query<[ContextNode[]]>(
-    `SELECT * FROM context_node WHERE trust != 'stale'`
+    `SELECT * FROM context_node WHERE trust != 'stale' ORDER BY occurred_at DESC LIMIT ${SCAN_LIMIT}`
   );
 
-  if (!nodes || nodes.length < 2) return { found: 0, pairs };
+  if (!nodes || nodes.length < 2) return { found: 0, pairs, scanned: 0 };
 
   // Check all pairs for conflicts not yet recorded
   for (let i = 0; i < nodes.length; i++) {
@@ -764,7 +843,7 @@ export async function scanConflicts(): Promise<{ found: number; pairs: ConflictP
     }
   }
 
-  return { found: pairs.length, pairs };
+  return { found: pairs.length, pairs, scanned: nodes.length };
 }
 
 export async function resolveConflict(opts: {
@@ -774,6 +853,11 @@ export async function resolveConflict(opts: {
   author: string;
 }): Promise<{ success: boolean; message: string }> {
   const db = await getDb();
+
+  // Validate: keep and discard can't be the same
+  if (opts.keep === opts.discard) {
+    return { success: false, message: 'Cannot keep and discard the same node' };
+  }
 
   // Mark the discarded node as stale
   const [discarded] = await db.query<[ContextNode[]]>(
@@ -785,19 +869,31 @@ export async function resolveConflict(opts: {
     return { success: false, message: `No node found with CID: ${opts.discard}` };
   }
 
+  // Guard: already resolved (idempotent)
+  if ((discarded[0] as any).trust === 'stale') {
+    return { success: true, message: `${opts.discard} is already stale — conflict may have been resolved by another agent` };
+  }
+
   await db.query(`UPDATE $id SET trust = 'stale'`, { id: (discarded[0] as any).id });
 
-  // Optionally promote the kept node
+  // Verify the kept node still exists and is active
   const [kept] = await db.query<[ContextNode[]]>(
     `SELECT * FROM context_node WHERE cid = $cid`,
     { cid: opts.keep }
   );
 
-  if (kept && kept.length > 0) {
-    const currentTrust = (kept[0] as any).trust;
-    if (currentTrust === 'tentative' || currentTrust === 'individual') {
-      await db.query(`UPDATE $id SET trust = 'consensus'`, { id: (kept[0] as any).id });
-    }
+  if (!kept || kept.length === 0) {
+    return { success: false, message: `Kept node not found with CID: ${opts.keep}. Discard was still marked stale.` };
+  }
+
+  if ((kept[0] as any).trust === 'stale') {
+    return { success: false, message: `Kept node ${opts.keep} is already stale — both sides of the conflict are now stale. Review needed.` };
+  }
+
+  // Promote the kept node if it's low-trust (conflict resolution is a consensus signal)
+  const currentTrust = (kept[0] as any).trust;
+  if (currentTrust === 'tentative' || currentTrust === 'individual') {
+    await db.query(`UPDATE $id SET trust = 'consensus'`, { id: (kept[0] as any).id });
   }
 
   await auditLog(db, 'resolve_conflict', opts.author, [opts.keep, opts.discard]);
