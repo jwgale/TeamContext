@@ -1099,7 +1099,7 @@ export async function getVotingSignals(opts?: {
 
   // Get all views and aggregate in-memory (SurrealDB GROUP BY has limited conditional counting)
   const [allViews] = await db.query<[any[]]>(
-    `SELECT node_cid, agent, action_taken FROM context_view ORDER BY viewed_at DESC LIMIT 5000`
+    `SELECT node_cid, agent, action_taken, viewed_at FROM context_view ORDER BY viewed_at DESC LIMIT 5000`
   );
 
   if (!allViews || allViews.length === 0) return [];
