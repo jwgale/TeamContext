@@ -1064,9 +1064,9 @@ async function trackContextViews(nodes: ContextNode[], agent: string, sessionId:
   for (const node of nodes) {
     if (!node.cid) continue;
     db.query(
-      `CREATE context_view SET node_cid = $cid, agent = $agent, session_id = $session, viewed_at = $now`,
-      { cid: node.cid, agent, session: sessionId, now }
-    ).catch(() => {}); // Silent failure — instrumentation should never break the system
+      `CREATE context_view SET node_cid = $cid, agent = $agent, session_id = $sid, viewed_at = $now`,
+      { cid: node.cid, agent, sid: sessionId, now }
+    ).catch((err) => { console.error(`View tracking failed: ${(err as Error).message}`); });
   }
 }
 
