@@ -281,6 +281,25 @@ async function cmdSignals(args: string[]) {
   console.log(`\n  ${c.dim}Endorse = views with no stale/supersede action (implicit agreement)${c.reset}`);
 }
 
+async function cmdObserve(args: string[]) {
+  const note = args.join(' ').trim();
+  if (!note) {
+    console.log(`Usage: ctx observe <your observation>`);
+    console.log(`  Example: ctx observe "conflict between session summaries was noise"`);
+    return;
+  }
+
+  const result = await post('/api/record', {
+    content: `Observation: ${note}`,
+    kind: 'insight',
+    scope: ['observations'],
+    author: 'jason',
+    source: 'manual',
+  });
+
+  console.log(`${c.green}Recorded${c.reset} ${c.dim}(${result.cid})${c.reset}`);
+}
+
 // --- Main ---
 function usage() {
   console.log(`
@@ -293,6 +312,7 @@ ${c.bold}Usage:${c.reset}
   ctx log [--limit N] [--scope tag] [--kind K]  Recent entries chronologically
   ctx aliases [add|rm|list]                     Manage scope aliases
   ctx signals [--limit N] [--scope tag]         Voting signal analysis
+  ctx observe <note>                            Record a human observation
 
 ${c.bold}Environment:${c.reset}
   SCL_URL   Server URL (default: http://127.0.0.1:3100)
@@ -328,6 +348,9 @@ async function main() {
         break;
       case 'signals': case 'sig':
         await cmdSignals(rest);
+        break;
+      case 'observe': case 'o': case 'note':
+        await cmdObserve(rest);
         break;
       default:
         console.error(`${c.red}Unknown command: ${cmd}${c.reset}`);
