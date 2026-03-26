@@ -12,9 +12,12 @@ export type AccessLevel = 'public' | 'internal' | 'confidential' | 'restricted';
 export type Source = 'agent_session' | 'git_commit' | 'pr_description' | 'manual' | 'artifact_file';
 export type UpdateAction = 'promote' | 'demote' | 'stale' | 'supersede' | 'expire';
 
-// Conflict detection threshold — lowered from 0.85 after stress testing showed
-// semantically contradictory entries (camelCase vs snake_case) scoring 0.8497
-const CONFLICT_THRESHOLD = 0.80;
+// Conflict detection thresholds.
+// Raised from 0.80 after soak testing: session summaries from the same project
+// scored 0.81-0.92 and produced 8 false conflicts in one day. The real conflicts
+// (e.g. camelCase vs snake_case conventions) scored ~0.85, but those are better
+// caught at a higher threshold with fewer false positives.
+const CONFLICT_THRESHOLD = 0.88;
 // Entries above this threshold with compatible content are likely duplicates
 const DUPLICATE_THRESHOLD = 0.95;
 
@@ -425,7 +428,7 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
   }
 
   // Detect semantic conflicts — check existing nodes in same scope
-  const conflicts = await detectConflicts(cid, embedding, normalizedScope, nodeId);
+  const conflicts = await detectConflicts(cid, embedding, normalizedScope, nodeId, input.author, input.kind, input.source);
 
   // Track scope co-occurrence for alias learning
   await trackCooccurrence(normalizedScope);
@@ -451,11 +454,18 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
   return { cid, conflicts, warnings };
 }
 
+// Kinds that represent progress updates rather than competing claims.
+// Same-author entries of these kinds should not conflict with each other.
+const PROGRESS_KINDS: Set<string> = new Set(['active_work', 'insight', 'gotcha']);
+
 async function detectConflicts(
   newCid: string,
   newEmbedding: number[],
   scope: string[],
-  newNodeId: string
+  newNodeId: string,
+  author: string,
+  kind: Kind,
+  source?: Source,
 ): Promise<ConflictPair[]> {
   const db = await getDb();
   const conflicts: ConflictPair[] = [];
@@ -486,6 +496,18 @@ async function detectConflicts(
 
   for (const candidate of candidates) {
     if (!candidate.embedding || candidate.embedding.length === 0) continue;
+
+    // Skip same-author progress entries — session summaries, insights, and
+    // gotchas from the same author are updates, not contradictions.
+    if (candidate.author === author && PROGRESS_KINDS.has(kind) && PROGRESS_KINDS.has(candidate.kind)) {
+      continue;
+    }
+
+    // Skip git commit vs git commit — commits from the same repo are always
+    // semantically similar. Cross-source conflicts (commit vs decision) still fire.
+    if (source === 'git_commit' && candidate.source === 'git_commit') {
+      continue;
+    }
 
     const similarity = cosineSimilarity(newEmbedding, candidate.embedding);
 
