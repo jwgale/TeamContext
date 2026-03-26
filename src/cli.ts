@@ -239,6 +239,48 @@ async function cmdAliases(args: string[]) {
   console.log(`\n  ${c.dim}S=seed  M=manual  L=learned  (N)=usage count${c.reset}`);
 }
 
+async function cmdSignals(args: string[]) {
+  let limit = 20;
+  let scope: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--limit' && args[i + 1]) limit = parseInt(args[++i], 10);
+    else if (args[i] === '--scope' && args[i + 1]) scope = args[++i];
+  }
+
+  const params = new URLSearchParams();
+  params.set('limit', String(limit));
+  if (scope) params.set('scope', scope);
+
+  const data = await get(`/api/signals?${params}`);
+
+  if (!data.signals || data.signals.length === 0) {
+    console.log(`${c.dim}No voting signals yet. Context needs to be viewed by agents first.${c.reset}`);
+    return;
+  }
+
+  console.log(`\n${c.bold}Voting Signals (${data.signals.length} nodes with views):${c.reset}\n`);
+  console.log(`  ${c.dim}${'CID'.padEnd(18)} ${'Trust'.padEnd(14)} ${'Views'.padStart(5)} ${'Agents'.padStart(6)} ${'Endorse'.padStart(7)} ${'Stale'.padStart(5)} ${'Super'.padStart(5)}  Summary${c.reset}`);
+  console.log(`  ${c.dim}${'─'.repeat(90)}${c.reset}`);
+
+  for (const s of data.signals) {
+    const endorseRate = s.total_views > 0 ? Math.round((s.endorsements / s.total_views) * 100) : 0;
+    const endorseColor = endorseRate >= 80 ? c.green : endorseRate >= 50 ? c.yellow : c.red;
+    console.log(
+      `  ${s.cid.substring(0, 16)}.. ` +
+      `${s.trust.padEnd(14)} ` +
+      `${String(s.total_views).padStart(5)} ` +
+      `${String(s.unique_agents).padStart(6)} ` +
+      `${endorseColor}${String(s.endorsements).padStart(7)}${c.reset} ` +
+      `${String(s.stales).padStart(5)} ` +
+      `${String(s.supersedes).padStart(5)}  ` +
+      `${(s.summary || '').substring(0, 40)}`
+    );
+  }
+
+  console.log(`\n  ${c.dim}Endorse = views with no stale/supersede action (implicit agreement)${c.reset}`);
+}
+
 // --- Main ---
 function usage() {
   console.log(`
@@ -250,6 +292,7 @@ ${c.bold}Usage:${c.reset}
   ctx conflicts [scope...]                      Unresolved contradictions
   ctx log [--limit N] [--scope tag] [--kind K]  Recent entries chronologically
   ctx aliases [add|rm|list]                     Manage scope aliases
+  ctx signals [--limit N] [--scope tag]         Voting signal analysis
 
 ${c.bold}Environment:${c.reset}
   SCL_URL   Server URL (default: http://127.0.0.1:3100)
@@ -282,6 +325,9 @@ async function main() {
         break;
       case 'aliases': case 'alias': case 'a':
         await cmdAliases(rest);
+        break;
+      case 'signals': case 'sig':
+        await cmdSignals(rest);
         break;
       default:
         console.error(`${c.red}Unknown command: ${cmd}${c.reset}`);

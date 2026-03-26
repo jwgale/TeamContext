@@ -660,6 +660,7 @@ export async function updateContext(opts: {
         return { success: true, message: `${opts.target} is already stale` };
       }
       await db.query(`UPDATE $id SET trust = 'stale'`, { id: node.id });
+      markViewAction(opts.target, opts.author, 'stale'); // voting signal
       await auditLog(db, 'update_stale', opts.author, [opts.target]);
       return { success: true, message: `Marked ${opts.target} as stale${opts.reason ? ': ' + opts.reason : ''}` };
     }
@@ -669,6 +670,7 @@ export async function updateContext(opts: {
         return { success: false, message: 'superseded_by CID is required for supersede action' };
       }
       await db.query(`UPDATE $id SET trust = 'stale'`, { id: node.id });
+      markViewAction(opts.target, opts.author, 'supersede'); // voting signal
       // Create supersedes edge from new node to old
       const [newNodes] = await db.query<[ContextNode[]]>(
         `SELECT * FROM context_node WHERE cid = $cid`,
@@ -940,6 +942,8 @@ export async function getStatus(opts?: {
 export async function initSession(opts?: {
   scope?: string[];
   max_tokens?: number;
+  agent?: string;
+  session_id?: string;
 }): Promise<{
   architecture: ContextNode[];
   recent_decisions: ContextNode[];
@@ -985,16 +989,23 @@ export async function initSession(opts?: {
     similarity: c.similarity,
   }));
 
+  // Track context views for voting signal analysis
+  const allServed = [...(architecture || []), ...(recentDecisions || []), ...(activeWork || [])];
+  const agent = opts?.agent || 'unknown';
+  const sessionId = opts?.session_id || `init-${Date.now()}`;
+  trackContextViews(allServed, agent, sessionId);
+
   // Audit log
   await db.query(
     `CREATE audit_log SET
       timestamp = $ts,
       operation = 'init',
-      agent_id = 'system',
+      agent_id = $agent,
       engineer = 'system',
       scopes_accessed = $scopes`,
     {
       ts: new DateTime(new Date().toISOString()),
+      agent,
       scopes: opts?.scope || [],
     }
   );
@@ -1036,6 +1047,96 @@ export async function getRecentEntries(opts?: {
   );
 
   return results || [];
+}
+
+// --- Voting signal instrumentation ---
+// Track which context nodes are served to which agents.
+// This data will inform the production voting feature:
+// - Nodes viewed by many agents without being staled = high implicit trust
+// - Agents who view the same scopes = potential voting peers
+// - Time between view and supersede/stale = endorsement signal
+
+async function trackContextViews(nodes: ContextNode[], agent: string, sessionId: string): Promise<void> {
+  const db = await getDb();
+  const now = new DateTime(new Date().toISOString());
+
+  // Fire-and-forget — don't block the response for instrumentation
+  for (const node of nodes) {
+    if (!node.cid) continue;
+    db.query(
+      `CREATE context_view SET node_cid = $cid, agent = $agent, session_id = $session, viewed_at = $now`,
+      { cid: node.cid, agent, session: sessionId, now }
+    ).catch(() => {}); // Silent failure — instrumentation should never break the system
+  }
+}
+
+// Mark what action was taken on a viewed node (for endorsement analysis)
+export async function markViewAction(nodeCid: string, agent: string, action: string): Promise<void> {
+  const db = await getDb();
+  // Update the most recent view of this node by this agent
+  await db.query(
+    `UPDATE context_view SET action_taken = $action WHERE node_cid = $cid AND agent = $agent AND action_taken = NONE ORDER BY viewed_at DESC LIMIT 1`,
+    { cid: nodeCid, agent, action }
+  ).catch(() => {});
+}
+
+// Get voting signals for analysis: which nodes have the most implicit endorsements
+export async function getVotingSignals(opts?: {
+  scope?: string[];
+  limit?: number;
+}): Promise<Array<{
+  cid: string;
+  summary: string;
+  trust: Trust;
+  total_views: number;
+  unique_agents: number;
+  endorsements: number; // views with no negative action
+  supersedes: number;
+  stales: number;
+}>> {
+  const db = await getDb();
+  const limit = opts?.limit || 20;
+
+  // Get view counts grouped by node
+  const [views] = await db.query<[any[]]>(
+    `SELECT node_cid,
+            count() AS total_views,
+            array::distinct(agent) AS agents,
+            count(action_taken = NONE OR action_taken = NULL) AS endorsements,
+            count(action_taken = 'supersede') AS supersedes,
+            count(action_taken = 'stale') AS stales
+     FROM context_view
+     GROUP BY node_cid
+     ORDER BY total_views DESC
+     LIMIT $limit`,
+    { limit }
+  );
+
+  if (!views || views.length === 0) return [];
+
+  // Enrich with node data
+  const results = [];
+  for (const v of views) {
+    const [nodes] = await db.query<[ContextNode[]]>(
+      `SELECT * FROM context_node WHERE cid = $cid`,
+      { cid: v.node_cid }
+    );
+    if (nodes && nodes.length > 0) {
+      const node = nodes[0];
+      results.push({
+        cid: node.cid,
+        summary: node.summary || node.content?.substring(0, 80) || '',
+        trust: node.trust,
+        total_views: v.total_views || 0,
+        unique_agents: (v.agents || []).length,
+        endorsements: v.endorsements || 0,
+        supersedes: v.supersedes || 0,
+        stales: v.stales || 0,
+      });
+    }
+  }
+
+  return results;
 }
 
 async function auditLog(db: any, operation: string, author: string, cids: string[]): Promise<void> {

@@ -80,6 +80,19 @@ DEFINE FIELD IF NOT EXISTS count ON scope_cooccurrence TYPE int DEFAULT 1;
 DEFINE FIELD IF NOT EXISTS last_seen ON scope_cooccurrence TYPE datetime;
 DEFINE INDEX IF NOT EXISTS idx_cooccur_pair ON scope_cooccurrence FIELDS scope_a, scope_b UNIQUE;
 
+-- Context view tracking (for voting signal analysis)
+-- Records which context nodes were served to which sessions.
+-- An "implicit endorsement" = node was viewed but not superseded/staled.
+DEFINE TABLE IF NOT EXISTS context_view SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS node_cid ON context_view TYPE string;
+DEFINE FIELD IF NOT EXISTS agent ON context_view TYPE string;
+DEFINE FIELD IF NOT EXISTS session_id ON context_view TYPE string;
+DEFINE FIELD IF NOT EXISTS viewed_at ON context_view TYPE datetime;
+DEFINE FIELD IF NOT EXISTS action_taken ON context_view TYPE option<string>;
+DEFINE INDEX IF NOT EXISTS idx_view_node ON context_view FIELDS node_cid;
+DEFINE INDEX IF NOT EXISTS idx_view_agent ON context_view FIELDS agent;
+DEFINE INDEX IF NOT EXISTS idx_view_session ON context_view FIELDS session_id;
+
 -- Audit log table
 DEFINE TABLE IF NOT EXISTS audit_log SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS timestamp ON audit_log TYPE datetime;

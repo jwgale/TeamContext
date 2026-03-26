@@ -18,6 +18,7 @@ import {
   resolveConflict,
   scanConflicts,
   getRecentEntries,
+  getVotingSignals,
   loadAliases,
   addAlias,
   removeAlias,
@@ -551,6 +552,12 @@ async function main() {
             const aliases = await listAliases();
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: true, aliases }));
+          } else if (url.pathname === '/api/signals') {
+            const limit = parseInt(url.searchParams.get('limit') || '20', 10);
+            const scope = url.searchParams.get('scope')?.split(',').filter(Boolean);
+            const signals = await getVotingSignals({ limit, scope });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, signals }));
           } else {
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Unknown API endpoint' }));
