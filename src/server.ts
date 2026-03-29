@@ -432,7 +432,7 @@ function createMcpServer(): McpServer {
         .describe('CID of the context node this replaces'),
       author: z.string()
         .describe('Identity of the agent/engineer recording this'),
-      source: z.enum(['agent_session', 'git_commit', 'pr_description', 'manual', 'artifact_file']).optional()
+      source: z.enum(['agent_session', 'git_commit', 'pr_description', 'pr_review', 'manual', 'artifact_file']).optional()
         .describe('How this context was captured'),
       access: z.enum(['public', 'internal', 'confidential', 'restricted']).optional()
         .describe('Access classification'),
@@ -499,9 +499,9 @@ function createMcpServer(): McpServer {
         .describe('Only entries after this ISO datetime'),
       limit: z.number().optional()
         .describe('Max results (default: 10)'),
-      sources: z.array(z.enum(['agent_session', 'git_commit', 'pr_description', 'manual', 'artifact_file'])).optional()
+      sources: z.array(z.enum(['agent_session', 'git_commit', 'pr_description', 'pr_review', 'manual', 'artifact_file'])).optional()
         .describe('Only include results from these source types'),
-      exclude_sources: z.array(z.enum(['agent_session', 'git_commit', 'pr_description', 'manual', 'artifact_file'])).optional()
+      exclude_sources: z.array(z.enum(['agent_session', 'git_commit', 'pr_description', 'pr_review', 'manual', 'artifact_file'])).optional()
         .describe('Exclude results from these source types'),
       retrieval_mode: z.enum(['balanced', 'durable', 'full']).optional()
         .describe('balanced keeps current behavior, durable hides low-value commit artifacts by default, full keeps every source class in play'),

@@ -186,6 +186,11 @@ Good capture examples:
 - “Decision: use queue-based retries for auth refresh handling”
 - “Gotcha: SurrealDB liveness checks must use RETURN 1, not SELECT 1”
 - “Convention: keep review queue items policy-tagged by curation class”
+- an ADR, roadmap, or spec ingested through `ctx ingest-artifact`
+- a reviewed repo-wide artifact sweep through `ctx ingest-artifacts --apply`
+- a PR description ingested through `ctx ingest-pr-description`
+- a review-thread conclusion summary ingested through `ctx ingest-review-thread`
+- a reviewed session-end summary recorded through `ctx session-summary --record`
 
 Bad capture examples:
 
@@ -193,6 +198,7 @@ Bad capture examples:
 - obvious temporary scratch notes
 - low-signal commit boilerplate
 - duplicate restatements of existing durable context
+- generic commits captured automatically with no rationale or decision signal
 
 ### 7.3 End Of Work
 

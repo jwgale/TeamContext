@@ -5,15 +5,32 @@
 # Install: cp this file to .git/hooks/post-commit && chmod +x .git/hooks/post-commit
 # Or: ln -sf /path/to/shared-context-layer/hooks/post-commit .git/hooks/post-commit
 
-SCL_URL="${SCL_URL:-http://10.0.0.113:3100}"
+SCL_URL="${SCL_URL:-http://127.0.0.1:3100}"
 SCL_AUTHOR="${SCL_AUTHOR:-$(git config user.name || echo 'unknown')}"
+SCL_CAPTURE_MODE="${SCL_CAPTURE_MODE:-smart}"
 
 # Get commit details
 COMMIT_HASH=$(git rev-parse --short HEAD)
 COMMIT_MSG=$(git log -1 --pretty=%B)
 COMMIT_AUTHOR=$(git log -1 --pretty=%an)
 CHANGED_FILES=$(git diff-tree --no-commit-id --name-only -r HEAD | head -20)
+CHANGED_COUNT=$(printf "%s\n" "$CHANGED_FILES" | sed '/^$/d' | wc -l | tr -d ' ')
 REPO_NAME=$(basename "$(git rev-parse --show-toplevel)")
+COMMIT_SUBJECT=$(printf "%s\n" "$COMMIT_MSG" | head -n1)
+COMMIT_BODY=$(printf "%s\n" "$COMMIT_MSG" | tail -n +2)
+
+# Skip merge commits and explicit skip markers.
+if [ "$(git rev-list --parents -n 1 HEAD | awk '{print NF-1}')" -gt 1 ]; then
+  exit 0
+fi
+
+if printf "%s\n" "$COMMIT_MSG" | grep -qiE '(^|\s)(\[skip-scl\]|scl:\s*skip)'; then
+  exit 0
+fi
+
+if [ "$SCL_CAPTURE_MODE" = "off" ]; then
+  exit 0
+fi
 
 # Derive scope from directory paths of changed files
 SCOPE=$(echo "$CHANGED_FILES" | awk -F'/' '{
@@ -24,41 +41,72 @@ SCOPE=$(echo "$CHANGED_FILES" | awk -F'/' '{
 # Convert to JSON array
 SCOPE_JSON=$(echo "$SCOPE" | tr ',' '\n' | awk '{printf "\"%s\",", $0}' | sed 's/,$//' | sed 's/^/[/' | sed 's/$/]/')
 
-# Decision signal keywords
-DECISION_PATTERN="(chose|decided|switched to|changed to|replaced|migrated|because|rationale|trade-?off|convention|standard)"
-
-# Detect content type based on commit message
+# Detect content type based on explicit markers first, then signal heuristics.
 KIND="insight"
 TIER="L3"
+EXPLICIT_MARKER=""
+SIGNAL_PATTERN="(chose|decid|switched to|changed to|replaced|migrated|because|rationale|trade-?off|root cause|convention|standard|pattern|policy|architect|redesign|breaking change|workaround|gotcha|hotfix)"
+GENERIC_SUBJECT_PATTERN='^(fix|add|update|change|cleanup|wip|misc|refactor|test|small|minor)(\b|:)'
 
-# Check for decision signals
-if echo "$COMMIT_MSG" | grep -qiE "$DECISION_PATTERN"; then
+if printf "%s\n" "$COMMIT_SUBJECT" | grep -qiE '^decision:'; then
   KIND="decision"
   TIER="L1"
-fi
-
-# Check for convention signals
-if echo "$COMMIT_MSG" | grep -qiE "(convention|standard|always use|never use|must use|pattern)"; then
+  EXPLICIT_MARKER="decision"
+elif printf "%s\n" "$COMMIT_SUBJECT" | grep -qiE '^convention:'; then
   KIND="convention"
   TIER="L1"
-fi
-
-# Check for architecture signals
-if echo "$COMMIT_MSG" | grep -qiE "(architect|redesign|restructur|new service|new module|breaking change)"; then
+  EXPLICIT_MARKER="convention"
+elif printf "%s\n" "$COMMIT_SUBJECT" | grep -qiE '^architecture:'; then
   KIND="architecture"
   TIER="L0"
-fi
-
-# Check for fix/gotcha signals
-if echo "$COMMIT_MSG" | grep -qiE "(fix|bug|gotcha|workaround|hack|hotfix)"; then
+  EXPLICIT_MARKER="architecture"
+elif printf "%s\n" "$COMMIT_SUBJECT" | grep -qiE '^gotcha:'; then
   KIND="gotcha"
   TIER="L3"
+  EXPLICIT_MARKER="gotcha"
+elif printf "%s\n" "$COMMIT_SUBJECT" | grep -qiE '^active work:'; then
+  KIND="active_work"
+  TIER="L2"
+  EXPLICIT_MARKER="active_work"
+elif printf "%s\n" "$COMMIT_SUBJECT" | grep -qiE '^insight:'; then
+  KIND="insight"
+  TIER="L3"
+  EXPLICIT_MARKER="insight"
+fi
+
+# Smart mode skips commits that look like low-signal change traces.
+if [ "$SCL_CAPTURE_MODE" = "smart" ] && [ -z "$EXPLICIT_MARKER" ]; then
+  if printf "%s\n" "$COMMIT_SUBJECT" | grep -qiE "$GENERIC_SUBJECT_PATTERN" && ! printf "%s\n" "$COMMIT_MSG" | grep -qiE "$SIGNAL_PATTERN"; then
+    exit 0
+  fi
+  if [ "${#COMMIT_SUBJECT}" -lt 24 ] && ! printf "%s\n" "$COMMIT_MSG" | grep -qiE "$SIGNAL_PATTERN"; then
+    exit 0
+  fi
+  if [ "$CHANGED_COUNT" -gt 15 ] && ! printf "%s\n" "$COMMIT_MSG" | grep -qiE "$SIGNAL_PATTERN"; then
+    exit 0
+  fi
+fi
+
+if [ -z "$EXPLICIT_MARKER" ]; then
+  if printf "%s\n" "$COMMIT_MSG" | grep -qiE "(convention|standard|always use|never use|must use|pattern)"; then
+    KIND="convention"
+    TIER="L1"
+  elif printf "%s\n" "$COMMIT_MSG" | grep -qiE "(architect|redesign|restructur|new service|new module|breaking change)"; then
+    KIND="architecture"
+    TIER="L0"
+  elif printf "%s\n" "$COMMIT_MSG" | grep -qiE "(chose|decid|switched to|changed to|replaced|migrated|because|rationale|trade-?off|policy)"; then
+    KIND="decision"
+    TIER="L1"
+  elif printf "%s\n" "$COMMIT_MSG" | grep -qiE "(fix|bug|gotcha|workaround|hack|hotfix|root cause)"; then
+    KIND="gotcha"
+    TIER="L3"
+  fi
 fi
 
 # Build the content
 CONTENT="[${REPO_NAME}@${COMMIT_HASH}] ${COMMIT_MSG}
 
-Files changed: ${CHANGED_FILES}"
+Changed files (${CHANGED_COUNT}): ${CHANGED_FILES}"
 
 # Escape for JSON
 CONTENT_ESCAPED=$(echo "$CONTENT" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read().strip()))')

@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // ctx — CLI for browsing Shared Context Layer outside agent sessions
 
+import { readdir, readFile, stat } from 'fs/promises';
+import path from 'path';
+
 const BASE_URL = process.env.SCL_URL || 'http://127.0.0.1:3100';
 
 // --- Terminal colors ---
@@ -108,6 +111,116 @@ function formatQueryExplanation(result: any): string {
     out += `     ${c.dim}policy: ${result.curation_policy}${result.policy_rationale ? ` | ${result.policy_rationale}` : ''}${c.reset}\n`;
   }
   return out;
+}
+
+function inferArtifactMetadata(filePath: string): {
+  kind: string;
+  tier: string;
+  scope: string[];
+} {
+  const normalized = filePath.replace(/\\/g, '/').toLowerCase();
+  const parts = normalized.split('/').filter(Boolean);
+  const basename = parts[parts.length - 1] || normalized;
+  const stem = basename.replace(/\.[^.]+$/, '');
+
+  let kind = 'insight';
+  let tier = 'L3';
+
+  if (/(architecture|design)/i.test(basename)) {
+    kind = 'architecture';
+    tier = 'L0';
+  } else if (/(adr|decision|roadmap|spec)/i.test(basename)) {
+    kind = 'decision';
+    tier = 'L1';
+  } else if (/(convention|standard|policy)/i.test(basename)) {
+    kind = 'convention';
+    tier = 'L1';
+  } else if (/(plan|backlog|milestone)/i.test(basename)) {
+    kind = 'active_work';
+    tier = 'L2';
+  } else if (/(incident|postmortem|gotcha)/i.test(basename)) {
+    kind = 'gotcha';
+    tier = 'L3';
+  }
+
+  const ignored = new Set(['home', 'jason', 'code', 'docs', 'doc', 'research', 'notes', 'specs', 'spec', 'adrs', 'adr', 'plans', 'plan']);
+  const candidateScope = [...parts.slice(-4, -1), stem]
+    .map(part => part.replace(/[^a-z0-9_-]+/gi, '-').replace(/^-+|-+$/g, ''))
+    .filter(part => part && !ignored.has(part) && part.length > 1);
+
+  return {
+    kind,
+    tier,
+    scope: Array.from(new Set(candidateScope)).slice(0, 6),
+  };
+}
+
+const ARTIFACT_IGNORE_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  'coverage',
+  '.next',
+  '.turbo',
+  '.venv',
+  'venv',
+]);
+
+function artifactCandidate(relativePath: string): boolean {
+  return /(^|\/)(adr|adrs|spec|specs|plan|plans|roadmap|roadmaps|architecture|design|docs?)\//i.test(relativePath)
+    || /(roadmap|spec|adr|decision|convention|policy|architecture|design|plan|backlog|milestone|postmortem|incident|gotcha)\.(md|mdx|txt|rst)$/i.test(relativePath);
+}
+
+async function walkArtifactFiles(rootDir: string, baseDir = rootDir, found: string[] = []): Promise<string[]> {
+  const entries = await readdir(rootDir, { withFileTypes: true });
+
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') && entry.name !== '.github') continue;
+    if (ARTIFACT_IGNORE_DIRS.has(entry.name)) continue;
+
+    const absolutePath = path.join(rootDir, entry.name);
+    const relativePath = path.relative(baseDir, absolutePath).replace(/\\/g, '/');
+
+    if (entry.isDirectory()) {
+      await walkArtifactFiles(absolutePath, baseDir, found);
+      continue;
+    }
+
+    if (!entry.isFile()) continue;
+    if (artifactCandidate(relativePath)) {
+      found.push(absolutePath);
+    }
+  }
+
+  return found;
+}
+
+type ArtifactIngestPreview = {
+  path: string;
+  kind: string;
+  tier: string;
+  scope: string[];
+  bytes: number;
+};
+
+async function collectArtifactPreviews(rootDir: string, limit: number): Promise<ArtifactIngestPreview[]> {
+  const files = (await walkArtifactFiles(rootDir)).sort().slice(0, limit);
+  const previews: ArtifactIngestPreview[] = [];
+
+  for (const file of files) {
+    const content = await readFile(file, 'utf-8');
+    const inferred = inferArtifactMetadata(file);
+    previews.push({
+      path: file,
+      kind: inferred.kind,
+      tier: inferred.tier,
+      scope: inferred.scope,
+      bytes: Buffer.byteLength(content, 'utf-8'),
+    });
+  }
+
+  return previews;
 }
 
 // --- Commands ---
@@ -350,6 +463,337 @@ async function cmdObserve(args: string[]) {
   });
 
   console.log(`${c.green}Recorded${c.reset} ${c.dim}(${result.cid})${c.reset}`);
+}
+
+async function cmdIngestArtifact(args: string[]) {
+  const targetPath = args.find(arg => !arg.startsWith('--'));
+  if (!targetPath) {
+    console.log(`Usage: ctx ingest-artifact <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--dry-run]`);
+    return;
+  }
+
+  let author = process.env.SCL_AUTHOR || process.env.USER || 'unknown';
+  let scopeOverride: string[] | undefined;
+  let kindOverride: string | undefined;
+  let tierOverride: string | undefined;
+  const dryRun = args.includes('--dry-run');
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--author' && args[i + 1]) author = args[++i];
+    else if (args[i] === '--scope' && args[i + 1]) scopeOverride = args[++i].split(',').map(s => s.trim()).filter(Boolean);
+    else if (args[i] === '--kind' && args[i + 1]) kindOverride = args[++i];
+    else if (args[i] === '--tier' && args[i + 1]) tierOverride = args[++i];
+  }
+
+  const resolvedPath = path.resolve(targetPath);
+  const content = await readFile(resolvedPath, 'utf-8');
+  const inferred = inferArtifactMetadata(resolvedPath);
+  const payload = {
+    author,
+    content,
+    kind: kindOverride || inferred.kind,
+    tier: tierOverride || inferred.tier,
+    scope: scopeOverride || inferred.scope,
+    source: 'artifact_file',
+  };
+
+  if (dryRun) {
+    console.log(`\n${c.bold}Artifact Preview${c.reset}\n`);
+    console.log(`  Path:   ${resolvedPath}`);
+    console.log(`  Kind:   ${payload.kind}`);
+    console.log(`  Tier:   ${payload.tier}`);
+    console.log(`  Scope:  ${(payload.scope || []).join(', ') || 'none'}`);
+    console.log(`  Source: ${payload.source}`);
+    console.log(`  Bytes:  ${Buffer.byteLength(content, 'utf-8')}`);
+    return;
+  }
+
+  const result = await post('/api/record', payload);
+  console.log(`${c.green}Recorded${c.reset} ${c.dim}(${result.cid})${c.reset}`);
+}
+
+async function cmdIngestPrDescription(args: string[]) {
+  const targetPath = args.find(arg => !arg.startsWith('--'));
+  if (!targetPath) {
+    console.log(`Usage: ctx ingest-pr-description <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--dry-run]`);
+    return;
+  }
+
+  let author = process.env.SCL_AUTHOR || process.env.USER || 'unknown';
+  let scopeOverride: string[] | undefined;
+  let kindOverride: string | undefined;
+  let tierOverride: string | undefined;
+  const dryRun = args.includes('--dry-run');
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--author' && args[i + 1]) author = args[++i];
+    else if (args[i] === '--scope' && args[i + 1]) scopeOverride = args[++i].split(',').map(s => s.trim()).filter(Boolean);
+    else if (args[i] === '--kind' && args[i + 1]) kindOverride = args[++i];
+    else if (args[i] === '--tier' && args[i + 1]) tierOverride = args[++i];
+  }
+
+  const resolvedPath = path.resolve(targetPath);
+  const content = await readFile(resolvedPath, 'utf-8');
+  const inferred = inferArtifactMetadata(resolvedPath);
+  const defaultKind = kindOverride || (inferred.kind === 'active_work' ? 'active_work' : 'decision');
+  const defaultTier = tierOverride || (defaultKind === 'decision' ? 'L1' : inferred.tier === 'L0' ? 'L1' : inferred.tier);
+  const payload = {
+    author,
+    content,
+    kind: defaultKind,
+    tier: defaultTier,
+    scope: scopeOverride || inferred.scope,
+    source: 'pr_description',
+  };
+
+  if (dryRun) {
+    console.log(`\n${c.bold}PR Description Preview${c.reset}\n`);
+    console.log(`  Path:   ${resolvedPath}`);
+    console.log(`  Kind:   ${payload.kind}`);
+    console.log(`  Tier:   ${payload.tier}`);
+    console.log(`  Scope:  ${(payload.scope || []).join(', ') || 'none'}`);
+    console.log(`  Source: ${payload.source}`);
+    console.log(`  Bytes:  ${Buffer.byteLength(content, 'utf-8')}`);
+    return;
+  }
+
+  const result = await post('/api/record', payload);
+  console.log(`${c.green}Recorded${c.reset} ${c.dim}(${result.cid})${c.reset}`);
+}
+
+async function cmdIngestReviewThread(args: string[]) {
+  const targetPath = args.find(arg => !arg.startsWith('--'));
+  if (!targetPath) {
+    console.log(`Usage: ctx ingest-review-thread <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--dry-run]`);
+    return;
+  }
+
+  let author = process.env.SCL_AUTHOR || process.env.USER || 'unknown';
+  let scopeOverride: string[] | undefined;
+  let kindOverride: string | undefined;
+  let tierOverride: string | undefined;
+  const dryRun = args.includes('--dry-run');
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--author' && args[i + 1]) author = args[++i];
+    else if (args[i] === '--scope' && args[i + 1]) scopeOverride = args[++i].split(',').map(s => s.trim()).filter(Boolean);
+    else if (args[i] === '--kind' && args[i + 1]) kindOverride = args[++i];
+    else if (args[i] === '--tier' && args[i + 1]) tierOverride = args[++i];
+  }
+
+  const resolvedPath = path.resolve(targetPath);
+  const content = await readFile(resolvedPath, 'utf-8');
+  const inferred = inferArtifactMetadata(resolvedPath);
+  const normalizedContent = content.toLowerCase();
+  const defaultKind = kindOverride || (/(decision|approve|adopt|agreed)/i.test(content)
+    ? 'decision'
+    : /(risk|bug|blocked|gotcha|issue|regression|requested change)/i.test(content)
+      ? 'gotcha'
+      : 'insight');
+  const defaultTier = tierOverride || (defaultKind === 'decision' ? 'L1' : 'L3');
+  const payload = {
+    author,
+    content,
+    kind: defaultKind,
+    tier: defaultTier,
+    scope: scopeOverride || inferred.scope,
+    source: 'pr_review',
+  };
+
+  if (dryRun) {
+    console.log(`\n${c.bold}PR Review Preview${c.reset}\n`);
+    console.log(`  Path:   ${resolvedPath}`);
+    console.log(`  Kind:   ${payload.kind}`);
+    console.log(`  Tier:   ${payload.tier}`);
+    console.log(`  Scope:  ${(payload.scope || []).join(', ') || 'none'}`);
+    console.log(`  Source: ${payload.source}`);
+    console.log(`  Bytes:  ${Buffer.byteLength(content, 'utf-8')}`);
+    return;
+  }
+
+  const result = await post('/api/record', payload);
+  console.log(`${c.green}Recorded${c.reset} ${c.dim}(${result.cid})${c.reset}`);
+}
+
+async function cmdSessionSummary(args: string[]) {
+  const targetPath = args.find(arg => !arg.startsWith('--'));
+  if (!targetPath) {
+    console.log(`Usage: ctx session-summary <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--record]`);
+    return;
+  }
+
+  let author = process.env.SCL_AUTHOR || process.env.USER || 'unknown';
+  let scopeOverride: string[] | undefined;
+  let kindOverride: string | undefined;
+  let tierOverride: string | undefined;
+  const record = args.includes('--record');
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--author' && args[i + 1]) author = args[++i];
+    else if (args[i] === '--scope' && args[i + 1]) scopeOverride = args[++i].split(',').map(s => s.trim()).filter(Boolean);
+    else if (args[i] === '--kind' && args[i + 1]) kindOverride = args[++i];
+    else if (args[i] === '--tier' && args[i + 1]) tierOverride = args[++i];
+  }
+
+  const resolvedPath = path.resolve(targetPath);
+  const content = await readFile(resolvedPath, 'utf-8');
+  const inferred = inferArtifactMetadata(resolvedPath);
+  const defaultKind = kindOverride || (/(decision|conclusion|agreed)/i.test(content)
+    ? 'decision'
+    : /(gotcha|risk|bug|blocked|follow-up)/i.test(content)
+      ? 'gotcha'
+      : 'active_work');
+  const defaultTier = tierOverride || (defaultKind === 'decision' ? 'L1' : defaultKind === 'active_work' ? 'L2' : 'L3');
+  const payload = {
+    author,
+    content,
+    kind: defaultKind,
+    tier: defaultTier,
+    scope: scopeOverride || inferred.scope,
+    source: 'agent_session',
+  };
+
+  console.log(`\n${c.bold}Session Summary Preview${c.reset}\n`);
+  console.log(`  Path:   ${resolvedPath}`);
+  console.log(`  Kind:   ${payload.kind}`);
+  console.log(`  Tier:   ${payload.tier}`);
+  console.log(`  Scope:  ${(payload.scope || []).join(', ') || 'none'}`);
+  console.log(`  Source: ${payload.source}`);
+  console.log(`  Bytes:  ${Buffer.byteLength(content, 'utf-8')}`);
+
+  if (!record) {
+    console.log(`\n${c.dim}Dry run only. Re-run with --record to store this session summary in SCL.${c.reset}`);
+    return;
+  }
+
+  const result = await post('/api/record', payload);
+  console.log(`\n${c.green}Recorded${c.reset} ${c.dim}(${result.cid})${c.reset}`);
+}
+
+async function cmdWatchArtifacts(args: string[]) {
+  let rootDir = process.cwd();
+  let limit = 30;
+  let intervalSeconds = 5;
+  let author = process.env.SCL_AUTHOR || process.env.USER || 'unknown';
+  const apply = args.includes('--apply');
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--root' && args[i + 1]) rootDir = path.resolve(args[++i]);
+    else if (args[i] === '--limit' && args[i + 1]) limit = parseInt(args[++i], 10);
+    else if (args[i] === '--interval' && args[i + 1]) intervalSeconds = parseInt(args[++i], 10);
+    else if (args[i] === '--author' && args[i + 1]) author = args[++i];
+  }
+
+  const known = new Map<string, number>();
+  const seed = await collectArtifactPreviews(rootDir, limit);
+  for (const preview of seed) {
+    const stats = await stat(preview.path);
+    known.set(preview.path, stats.mtimeMs);
+  }
+
+  console.log(`Watching ${rootDir} every ${intervalSeconds}s for artifact changes (${apply ? 'apply' : 'preview'} mode). Press Ctrl+C to stop.`);
+
+  while (true) {
+    const previews = await collectArtifactPreviews(rootDir, limit);
+    for (const preview of previews) {
+      const stats = await stat(preview.path);
+      const previousMtime = known.get(preview.path);
+      if (previousMtime === undefined || stats.mtimeMs > previousMtime) {
+        known.set(preview.path, stats.mtimeMs);
+        console.log(`\n${c.bold}Artifact changed${c.reset}: ${preview.path}`);
+        console.log(`  ${c.dim}${preview.kind} | ${preview.tier} | scope: ${(preview.scope || []).join(', ') || 'none'}${c.reset}`);
+        if (apply) {
+          const content = await readFile(preview.path, 'utf-8');
+          const result = await post('/api/record', {
+            author,
+            content,
+            kind: preview.kind,
+            tier: preview.tier,
+            scope: preview.scope,
+            source: 'artifact_file',
+          });
+          console.log(`  ${c.green}Recorded${c.reset} ${c.dim}(${result.cid})${c.reset}`);
+        }
+      }
+    }
+    await new Promise(resolve => setTimeout(resolve, intervalSeconds * 1000));
+  }
+}
+
+async function cmdScanArtifacts(args: string[]) {
+  let rootDir = process.cwd();
+  let limit = 30;
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--root' && args[i + 1]) rootDir = path.resolve(args[++i]);
+    else if (args[i] === '--limit' && args[i + 1]) limit = parseInt(args[++i], 10);
+  }
+
+  const previews = await collectArtifactPreviews(rootDir, limit);
+
+  console.log(`\n${c.bold}Artifact Scan${c.reset}\n`);
+  console.log(`  Root:  ${rootDir}`);
+  console.log(`  Found: ${previews.length}`);
+
+  if (previews.length === 0) {
+    console.log(`\n${c.dim}No candidate artifact files found.${c.reset}`);
+    return;
+  }
+
+  for (const preview of previews) {
+    console.log(`\n  ${preview.path}`);
+    console.log(`    ${c.dim}${preview.kind} | ${preview.tier} | scope: ${(preview.scope || []).join(', ') || 'none'} | ${preview.bytes} bytes${c.reset}`);
+  }
+}
+
+async function cmdIngestArtifacts(args: string[]) {
+  let rootDir = process.cwd();
+  let limit = 30;
+  let author = process.env.SCL_AUTHOR || process.env.USER || 'unknown';
+  const apply = args.includes('--apply');
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--root' && args[i + 1]) rootDir = path.resolve(args[++i]);
+    else if (args[i] === '--limit' && args[i + 1]) limit = parseInt(args[++i], 10);
+    else if (args[i] === '--author' && args[i + 1]) author = args[++i];
+  }
+
+  const previews = await collectArtifactPreviews(rootDir, limit);
+
+  console.log(`\n${c.bold}Artifact Ingestion Preview${c.reset}\n`);
+  console.log(`  Root:   ${rootDir}`);
+  console.log(`  Files:  ${previews.length}`);
+
+  if (previews.length === 0) {
+    console.log(`\n${c.dim}No candidate artifact files found.${c.reset}`);
+    return;
+  }
+
+  for (const preview of previews) {
+    console.log(`  ${preview.path}`);
+    console.log(`    ${c.dim}${preview.kind} | ${preview.tier} | scope: ${(preview.scope || []).join(', ') || 'none'} | ${preview.bytes} bytes${c.reset}`);
+  }
+
+  if (!apply) {
+    console.log(`\n${c.dim}Dry run only. Re-run with --apply to ingest these artifacts.${c.reset}`);
+    return;
+  }
+
+  let created = 0;
+  for (const preview of previews) {
+    const content = await readFile(preview.path, 'utf-8');
+    const result = await post('/api/record', {
+      author,
+      content,
+      kind: preview.kind,
+      tier: preview.tier,
+      scope: preview.scope,
+      source: 'artifact_file',
+    });
+    if (result?.cid) created++;
+  }
+
+  console.log(`\n${c.green}Recorded:${c.reset} ${created}`);
 }
 
 async function cmdDoctor() {
@@ -814,6 +1258,19 @@ ${c.bold}Usage:${c.reset}
   ctx aliases [add|rm|list]                     Manage scope aliases
   ctx signals [--limit N] [--scope tag]         Voting signal analysis
   ctx observe <note>                            Record a human observation
+  ctx ingest-artifact <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--dry-run]
+                                               Ingest a spec, roadmap, ADR, or plan as an artifact_file record
+  ctx ingest-pr-description <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--dry-run]
+                                               Ingest a PR description or change-intent document as pr_description
+  ctx ingest-review-thread <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--dry-run]
+                                               Ingest a review-thread summary or export as pr_review
+  ctx scan-artifacts [--root DIR] [--limit N]   Discover likely artifact files in a repo
+  ctx ingest-artifacts [--root DIR] [--limit N] [--author X] [--apply]
+                                               Preview or bulk-ingest repo artifact files
+  ctx session-summary <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--record]
+                                               Preview or record a reviewed session-end summary as agent_session
+  ctx watch-artifacts [--root DIR] [--limit N] [--interval S] [--author X] [--apply]
+                                               Watch likely artifact files and preview or ingest changes
   ctx doctor                                    Run health and telemetry checks
   ctx pilot-report                              Show pilot-oriented health and curation summary
   ctx pilot-checklist                           Show operator checks for the current pilot state
@@ -871,6 +1328,27 @@ async function main() {
         break;
       case 'observe': case 'o': case 'note':
         await cmdObserve(rest);
+        break;
+      case 'ingest-artifact':
+        await cmdIngestArtifact(rest);
+        break;
+      case 'ingest-pr-description':
+        await cmdIngestPrDescription(rest);
+        break;
+      case 'ingest-review-thread':
+        await cmdIngestReviewThread(rest);
+        break;
+      case 'scan-artifacts':
+        await cmdScanArtifacts(rest);
+        break;
+      case 'ingest-artifacts':
+        await cmdIngestArtifacts(rest);
+        break;
+      case 'session-summary':
+        await cmdSessionSummary(rest);
+        break;
+      case 'watch-artifacts':
+        await cmdWatchArtifacts(rest);
         break;
       case 'doctor':
         await cmdDoctor();

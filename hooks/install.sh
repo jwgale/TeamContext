@@ -30,5 +30,6 @@ done
 
 echo ""
 echo "Done. SCL hooks installed."
-echo "Set SCL_URL to override server address (default: http://10.0.0.113:3100)"
+echo "Set SCL_URL to override server address (default: http://127.0.0.1:3100)"
 echo "Set SCL_AUTHOR to override author name (default: git config user.name)"
+echo "Set SCL_CAPTURE_MODE=all to capture every commit, smart to capture only higher-signal commits, or off to disable post-commit capture"

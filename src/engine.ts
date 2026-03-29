@@ -10,7 +10,7 @@ export type Tier = 'L0' | 'L1' | 'L2' | 'L3';
 export type Trust = 'authoritative' | 'consensus' | 'individual' | 'tentative' | 'stale';
 export type Kind = 'architecture' | 'decision' | 'convention' | 'active_work' | 'insight' | 'gotcha';
 export type AccessLevel = 'public' | 'internal' | 'confidential' | 'restricted';
-export type Source = 'agent_session' | 'git_commit' | 'pr_description' | 'manual' | 'artifact_file';
+export type Source = 'agent_session' | 'git_commit' | 'pr_description' | 'pr_review' | 'manual' | 'artifact_file';
 export type UpdateAction = 'promote' | 'demote' | 'stale' | 'supersede' | 'expire';
 
 // Conflict detection thresholds.
@@ -547,6 +547,7 @@ function sourceWeight(source: Source): number {
     case 'manual': return 0.02;
     case 'artifact_file': return 0.015;
     case 'pr_description': return 0.01;
+    case 'pr_review': return 0.01;
     case 'agent_session': return 0.005;
     case 'git_commit': return -0.03;
   }
@@ -557,6 +558,7 @@ function explainSource(source: Source): string {
     case 'manual': return 'manual: deliberately captured by a human or operator';
     case 'artifact_file': return 'artifact_file: sourced from a durable project artifact such as a spec or roadmap';
     case 'pr_description': return 'pr_description: extracted from change intent, often higher signal than raw commits';
+    case 'pr_review': return 'pr_review: curated review conclusions, risks, and requested changes from pull request discussion';
     case 'agent_session': return 'agent_session: useful session memory, but may reflect local reasoning rather than settled policy';
     case 'git_commit': return 'git_commit: good implementation trace, but often noisier than durable knowledge artifacts';
   }
@@ -567,7 +569,7 @@ export function classifyCurationPolicy(node: ContextNode): {
   rationale: string;
 } {
   const durableKinds = new Set<Kind>(['architecture', 'decision', 'convention']);
-  const durableSources = new Set<Source>(['artifact_file', 'manual', 'pr_description']);
+  const durableSources = new Set<Source>(['artifact_file', 'manual', 'pr_description', 'pr_review']);
   const promotableKinds = new Set<Kind>(['architecture', 'decision', 'convention', 'gotcha', 'insight']);
 
   if ((node.source === 'git_commit') || (node.source === 'agent_session' && node.kind === 'active_work')) {

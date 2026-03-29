@@ -32,7 +32,7 @@ DEFINE FIELD IF NOT EXISTS kind ON context_node TYPE string
 -- Provenance
 DEFINE FIELD IF NOT EXISTS author ON context_node TYPE string;
 DEFINE FIELD IF NOT EXISTS source ON context_node TYPE string
-  ASSERT $value IN ['agent_session', 'git_commit', 'pr_description', 'manual', 'artifact_file'];
+  ASSERT $value IN ['agent_session', 'git_commit', 'pr_description', 'pr_review', 'manual', 'artifact_file'];
 DEFINE FIELD IF NOT EXISTS occurred_at ON context_node TYPE datetime;
 DEFINE FIELD IF NOT EXISTS ingested_at ON context_node TYPE datetime;
 
@@ -107,3 +107,17 @@ DEFINE INDEX IF NOT EXISTS idx_audit_ts ON audit_log FIELDS timestamp;
 DEFINE INDEX IF NOT EXISTS idx_audit_engineer ON audit_log FIELDS engineer;
 
 `;
+
+export const SCHEMA_UPDATES = [
+  `DEFINE FIELD OVERWRITE tier ON context_node TYPE string
+    ASSERT $value IN ['L0', 'L1', 'L2', 'L3']`,
+  `DEFINE FIELD OVERWRITE trust ON context_node TYPE string
+    ASSERT $value IN ['authoritative', 'consensus', 'individual', 'tentative', 'stale']`,
+  `DEFINE FIELD OVERWRITE kind ON context_node TYPE string
+    ASSERT $value IN ['architecture', 'decision', 'convention', 'active_work', 'insight', 'gotcha']`,
+  `DEFINE FIELD OVERWRITE source ON context_node TYPE string
+    ASSERT $value IN ['agent_session', 'git_commit', 'pr_description', 'pr_review', 'manual', 'artifact_file']`,
+  `DEFINE FIELD OVERWRITE access_level ON context_node TYPE string
+    DEFAULT 'internal'
+    ASSERT $value IN ['public', 'internal', 'confidential', 'restricted']`,
+];

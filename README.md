@@ -183,3 +183,46 @@ Auto-capture context from commits:
 ```bash
 ./hooks/install.sh /path/to/your/repo
 ```
+
+The post-commit hook now defaults to `SCL_CAPTURE_MODE=smart`, which means:
+
+- explicit high-signal commit prefixes are always captured:
+  - `Decision:`
+  - `Convention:`
+  - `Architecture:`
+  - `Gotcha:`
+  - `Active work:`
+  - `Insight:`
+- generic low-signal subjects like `fix`, `add`, or `update` are skipped unless the body carries rationale or other decision signals
+- merge commits are skipped
+- `SCL: skip` or `[skip-scl]` disables capture for a specific commit
+
+The prepare-commit hook now injects durable team context while excluding raw `git_commit` artifacts, so commit messages are guided by shared memory instead of prior commit noise.
+
+Useful environment overrides:
+
+```bash
+export SCL_URL=http://127.0.0.1:3100
+export SCL_CAPTURE_MODE=smart   # smart | all | off
+export SCL_AUTHOR="Jason Gale"
+```
+
+## Artifact Capture
+
+Ingest specs, roadmaps, ADRs, or plans directly as durable artifacts:
+
+```bash
+node dist/cli.js ingest-artifact ROADMAP.md --dry-run
+node dist/cli.js ingest-artifact ROADMAP.md --author "Jason Gale"
+node dist/cli.js ingest-pr-description .github/pull_request_template.md --dry-run
+node dist/cli.js ingest-review-thread review-summary.md --dry-run
+node dist/cli.js session-summary session-end.md
+node dist/cli.js scan-artifacts --root .
+node dist/cli.js ingest-artifacts --root . --limit 20
+node dist/cli.js ingest-artifacts --root . --limit 20 --apply
+node dist/cli.js watch-artifacts --root . --limit 20
+```
+
+The CLI infers a sensible default `kind`, `tier`, and `scope` from the file path and name, and records artifacts with source `artifact_file`. For change-intent capture, `ingest-pr-description` records a document with source `pr_description`, `ingest-review-thread` records curated review conclusions with source `pr_review`, and `session-summary` provides a review-first path for session-end summaries before they are stored as `agent_session`.
+
+For repo-wide capture, `scan-artifacts` discovers likely `ADR`, `spec`, `roadmap`, `plan`, `architecture`, `design`, and related files while skipping build and dependency directories. `ingest-artifacts` previews those files by default and only records them when `--apply` is passed. `watch-artifacts` provides an optional polling watcher for those same candidate files.

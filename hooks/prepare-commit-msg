@@ -5,7 +5,7 @@
 #
 # Install: cp this file to .git/hooks/prepare-commit-msg && chmod +x .git/hooks/prepare-commit-msg
 
-SCL_URL="${SCL_URL:-http://10.0.0.113:3100}"
+SCL_URL="${SCL_URL:-http://127.0.0.1:3100}"
 COMMIT_MSG_FILE="$1"
 COMMIT_SOURCE="$2"
 
@@ -28,14 +28,17 @@ SCOPE=$(echo "$CHANGED_FILES" | awk -F'/' '{
 
 SCOPE_JSON=$(echo "$SCOPE" | tr ',' '\n' | awk '{printf "\"%s\",", $0}' | sed 's/,$//' | sed 's/^/[/' | sed 's/$/]/')
 
-# Query SCL for relevant active work and recent decisions
+# Query durable shared context, excluding raw commit artifacts so commit messages
+# see team memory rather than a loop of prior commit traces.
 RESPONSE=$(curl -s --max-time 3 -X POST "${SCL_URL}/api/query" \
   -H 'Content-Type: application/json' \
   -d "{
-    \"query\": \"recent decisions and active work\",
+    \"query\": \"recent decisions and active work for ${SCOPE}\",
     \"scope\": ${SCOPE_JSON},
     \"tiers\": [\"L1\", \"L2\"],
-    \"limit\": 3
+    \"retrieval_mode\": \"durable\",
+    \"exclude_sources\": [\"git_commit\"],
+    \"limit\": 5
   }" 2>/dev/null)
 
 if [ $? -ne 0 ] || [ -z "$RESPONSE" ]; then

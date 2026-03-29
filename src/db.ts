@@ -1,6 +1,6 @@
 // SurrealDB connection and initialization
 import { Surreal } from 'surrealdb';
-import { SCHEMA } from './schema.js';
+import { SCHEMA, SCHEMA_UPDATES } from './schema.js';
 import { incrementCounter, logError, logInfo, logWarn } from './telemetry.js';
 
 const SURREAL_URL = process.env.SURREAL_URL || 'http://127.0.0.1:8000';
@@ -76,6 +76,15 @@ export async function initSchema(): Promise<void> {
     } catch (err) {
       errors++;
       logWarn('db.schema_warning', { message: (err as Error).message });
+    }
+  }
+
+  for (const stmt of SCHEMA_UPDATES) {
+    try {
+      await conn.query(stmt);
+    } catch (err) {
+      errors++;
+      logWarn('db.schema_update_warning', { message: (err as Error).message });
     }
   }
   logInfo('db.schema_initialized', { statements: statements.length, warnings: errors });
