@@ -15,14 +15,17 @@ SCL is designed to help a small team or pilot group:
 
 ## Current Stage
 
-The repository is currently in late Phase 2 / early Phase 3 of the roadmap:
+The repository is currently in early Phase 5 of the roadmap:
 
 - Phase 1: prototype hardening and operator basics is complete
-- Phase 2: memory-quality, review, cleanup, and policy workflows are substantially complete
-- Phase 3: team-pilot readiness is now underway
+- Phase 2: memory-quality, review, cleanup, and policy workflows are complete for the current prototype cut
+- Phase 3: pilot-readiness workflows are complete for the current prototype cut
+- Phase 4: workflow-native capture is complete for the current prototype cut
+- Phase 5: measured team-pilot execution is now underway
 
 See [ROADMAP.md](./ROADMAP.md) for the full longitudinal plan.
 See [PILOT.md](./PILOT.md) for the small-team pilot protocol.
+See [TEAM-PILOT.md](./TEAM-PILOT.md) for the multi-user execution guide.
 
 ## Stack
 
@@ -86,6 +89,13 @@ node dist/cli.js pilot-report
 node dist/cli.js pilot-checklist
 node dist/cli.js pilot-history --limit 8
 node dist/cli.js pilot-metrics
+node dist/cli.js pilot-trends
+node dist/cli.js team-pilot-summary
+node dist/cli.js pilot-hotspots
+node dist/cli.js pilot-cleanup-candidates
+node dist/cli.js pilot-operator-digest
+node dist/cli.js pilot-signals
+node dist/cli.js pilot-retrospective --scope shared-context-layer
 node dist/cli.js pilot-weekly-report --week week-1
 node dist/cli.js hygiene
 node dist/cli.js review-queue --limit 10
@@ -108,6 +118,11 @@ The CLI remains the primary operator surface during the pilot, but the dashboard
 - Weekly Snapshot preview
 - Pilot Evidence
 - Pilot Metrics
+- Pilot Trends
+- Team Pilot Summary
+- Pilot Hotspots
+- Cleanup Candidates
+- Pilot Signals
 
 Examples:
 

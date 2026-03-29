@@ -42,6 +42,21 @@ async function del(path: string): Promise<any> {
   return res.json();
 }
 
+function parseWritePolicyArgs(args: string[], startIndex = 0): {
+  namespace: string;
+  access?: 'public' | 'internal' | 'confidential' | 'restricted';
+} {
+  let namespace = process.env.SCL_NAMESPACE || 'default';
+  let access: 'public' | 'internal' | 'confidential' | 'restricted' | undefined;
+
+  for (let i = startIndex; i < args.length; i++) {
+    if (args[i] === '--namespace' && args[i + 1]) namespace = args[i + 1];
+    else if (args[i] === '--access' && args[i + 1]) access = args[i + 1] as typeof access;
+  }
+
+  return { namespace, access };
+}
+
 // --- Formatters ---
 function tierColor(tier: string): string {
   switch (tier) {
@@ -239,6 +254,14 @@ async function cmdQuery(args: string[]) {
       opts.scope = args[++i].split(',');
       opts.query = opts.query.replace(`--scope ${args[i]}`, '').trim();
     }
+    if (args[i] === '--namespace' && args[i + 1]) {
+      opts.namespace = args[++i];
+      opts.query = opts.query.replace(`--namespace ${args[i]}`, '').trim();
+    }
+    if (args[i] === '--access-max' && args[i + 1]) {
+      opts.access_max = args[++i];
+      opts.query = opts.query.replace(`--access-max ${args[i]}`, '').trim();
+    }
     if (args[i] === '--limit' && args[i + 1]) {
       opts.limit = parseInt(args[++i], 10);
       opts.query = opts.query.replace(`--limit ${args[i]}`, '').trim();
@@ -259,6 +282,8 @@ async function cmdQuery(args: string[]) {
   // Clean up flags from query
   opts.query = opts.query
     .replace(/--scope\s+\S+/g, '')
+    .replace(/--namespace\s+\S+/g, '')
+    .replace(/--access-max\s+\S+/g, '')
     .replace(/--limit\s+\S+/g, '')
     .replace(/--mode\s+\S+/g, '')
     .replace(/--sources\s+\S+/g, '')
@@ -282,8 +307,16 @@ async function cmdQuery(args: string[]) {
 }
 
 async function cmdStatus(args: string[]) {
-  const scope = args.length > 0 ? `?scope=${args.join(',')}` : '';
-  const data = await get(`/api/status${scope}`);
+  const params = new URLSearchParams();
+  let scopeParts: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--namespace' && args[i + 1]) params.set('namespace', args[++i]);
+    else if (args[i] === '--access-max' && args[i + 1]) params.set('access_max', args[++i]);
+    else scopeParts.push(args[i]);
+  }
+  if (scopeParts.length > 0) params.set('scope', scopeParts.join(','));
+  const suffix = params.toString() ? `?${params}` : '';
+  const data = await get(`/api/status${suffix}`);
 
   console.log(`\n${c.bold}${c.blue}Active Work (L2)${c.reset}\n`);
   if (!data.active_work || data.active_work.length === 0) {
@@ -327,17 +360,23 @@ async function cmdConflicts(args: string[]) {
 async function cmdLog(args: string[]) {
   let limit = 20;
   let scope: string | undefined;
+  let namespace: string | undefined;
+  let accessMax: string | undefined;
   let kind: string | undefined;
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--limit' && args[i + 1]) limit = parseInt(args[++i], 10);
     else if (args[i] === '--scope' && args[i + 1]) scope = args[++i];
+    else if (args[i] === '--namespace' && args[i + 1]) namespace = args[++i];
+    else if (args[i] === '--access-max' && args[i + 1]) accessMax = args[++i];
     else if (args[i] === '--kind' && args[i + 1]) kind = args[++i];
   }
 
   const params = new URLSearchParams();
   params.set('limit', String(limit));
   if (scope) params.set('scope', scope);
+  if (namespace) params.set('namespace', namespace);
+  if (accessMax) params.set('access_max', accessMax);
   if (kind) params.set('kind', kind);
 
   const data = await get(`/api/log?${params}`);
@@ -457,12 +496,96 @@ async function cmdObserve(args: string[]) {
   const result = await post('/api/record', {
     content: `Observation: ${note}`,
     kind: 'insight',
+    ...parseWritePolicyArgs(args),
     scope: ['observations'],
     author: 'jason',
     source: 'manual',
   });
 
   console.log(`${c.green}Recorded${c.reset} ${c.dim}(${result.cid})${c.reset}`);
+}
+
+async function cmdNamespaces() {
+  const data = await get('/api/namespaces');
+  console.log(`\n${c.bold}Namespaces${c.reset}\n`);
+  for (const item of data.namespaces || []) {
+    console.log(`  ${String(item.namespace).padEnd(24)} ${String(item.count).padStart(5)}`);
+  }
+
+  if (Array.isArray(data.registry) && data.registry.length > 0) {
+    console.log(`\n${c.bold}Registry${c.reset}`);
+    for (const item of data.registry) {
+      const description = item.description ? ` | ${item.description}` : '';
+      const owner = item.owner ? ` | owner: ${item.owner}` : '';
+      console.log(`  ${String(item.namespace).padEnd(24)}${description}${owner}`);
+    }
+  }
+}
+
+async function cmdNamespacesManage(args: string[]) {
+  const subcmd = args[0];
+
+  if (!subcmd || subcmd === 'list') {
+    await cmdNamespaces();
+    return;
+  }
+
+  if (subcmd === 'add') {
+    const namespace = args[1];
+    if (!namespace) {
+      console.log(`Usage: ctx namespaces add <namespace> [--description TEXT] [--owner NAME]`);
+      return;
+    }
+
+    let description: string | undefined;
+    let owner: string | undefined;
+    for (let i = 2; i < args.length; i++) {
+      if (args[i] === '--description' && args[i + 1]) description = args[++i];
+      else if (args[i] === '--owner' && args[i + 1]) owner = args[++i];
+    }
+
+    await post('/api/namespaces', { namespace, description, owner });
+    console.log(`${c.green}Registered${c.reset} namespace ${c.bold}${namespace}${c.reset}`);
+    return;
+  }
+
+  if (subcmd === 'rm' || subcmd === 'remove' || subcmd === 'delete') {
+    const namespace = args[1];
+    if (!namespace) {
+      console.log(`Usage: ctx namespaces rm <namespace>`);
+      return;
+    }
+
+    const result = await del(`/api/namespaces?namespace=${encodeURIComponent(namespace)}`);
+    if (result.removed) {
+      console.log(`${c.green}Removed${c.reset} namespace ${c.bold}${namespace}${c.reset}`);
+    } else {
+      console.log(`${c.yellow}No registry entry${c.reset} for namespace ${c.bold}${namespace}${c.reset}`);
+    }
+    return;
+  }
+
+  console.log(`Usage: ctx namespaces [list|add|rm]`);
+}
+
+async function cmdGovernanceSummary() {
+  const data = await get('/api/governance-summary');
+  console.log(`\n${c.bold}Governance Summary${c.reset}\n`);
+
+  console.log(`${c.bold}Namespaces${c.reset}`);
+  for (const item of data.namespaces || []) {
+    console.log(`  ${String(item.namespace).padEnd(24)} ${String(item.count).padStart(5)}`);
+  }
+
+  console.log(`\n${c.bold}Access Levels${c.reset}`);
+  for (const item of data.access_levels || []) {
+    console.log(`  ${String(item.access_level).padEnd(24)} ${String(item.count).padStart(5)}`);
+  }
+
+  console.log(`\n${c.bold}Namespace / Access Matrix${c.reset}`);
+  for (const item of data.namespace_access_matrix || []) {
+    console.log(`  ${String(item.namespace).padEnd(20)} ${String(item.access_level).padEnd(14)} ${String(item.count).padStart(5)}`);
+  }
 }
 
 async function cmdIngestArtifact(args: string[]) {
@@ -477,6 +600,7 @@ async function cmdIngestArtifact(args: string[]) {
   let kindOverride: string | undefined;
   let tierOverride: string | undefined;
   const dryRun = args.includes('--dry-run');
+  const policy = parseWritePolicyArgs(args);
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--author' && args[i + 1]) author = args[++i];
@@ -493,6 +617,7 @@ async function cmdIngestArtifact(args: string[]) {
     content,
     kind: kindOverride || inferred.kind,
     tier: tierOverride || inferred.tier,
+    ...policy,
     scope: scopeOverride || inferred.scope,
     source: 'artifact_file',
   };
@@ -524,6 +649,7 @@ async function cmdIngestPrDescription(args: string[]) {
   let kindOverride: string | undefined;
   let tierOverride: string | undefined;
   const dryRun = args.includes('--dry-run');
+  const policy = parseWritePolicyArgs(args);
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--author' && args[i + 1]) author = args[++i];
@@ -542,6 +668,7 @@ async function cmdIngestPrDescription(args: string[]) {
     content,
     kind: defaultKind,
     tier: defaultTier,
+    ...policy,
     scope: scopeOverride || inferred.scope,
     source: 'pr_description',
   };
@@ -573,6 +700,7 @@ async function cmdIngestReviewThread(args: string[]) {
   let kindOverride: string | undefined;
   let tierOverride: string | undefined;
   const dryRun = args.includes('--dry-run');
+  const policy = parseWritePolicyArgs(args);
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--author' && args[i + 1]) author = args[++i];
@@ -596,6 +724,7 @@ async function cmdIngestReviewThread(args: string[]) {
     content,
     kind: defaultKind,
     tier: defaultTier,
+    ...policy,
     scope: scopeOverride || inferred.scope,
     source: 'pr_review',
   };
@@ -627,6 +756,7 @@ async function cmdSessionSummary(args: string[]) {
   let kindOverride: string | undefined;
   let tierOverride: string | undefined;
   const record = args.includes('--record');
+  const policy = parseWritePolicyArgs(args);
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--author' && args[i + 1]) author = args[++i];
@@ -649,6 +779,7 @@ async function cmdSessionSummary(args: string[]) {
     content,
     kind: defaultKind,
     tier: defaultTier,
+    ...policy,
     scope: scopeOverride || inferred.scope,
     source: 'agent_session',
   };
@@ -670,12 +801,43 @@ async function cmdSessionSummary(args: string[]) {
   console.log(`\n${c.green}Recorded${c.reset} ${c.dim}(${result.cid})${c.reset}`);
 }
 
+async function cmdPilotObservation(args: string[]) {
+  const category = args[0];
+  if (!category) {
+    console.log('Usage: ctx pilot-observation <helped|hurt|false_positive|missing_context|cleanup|promotion|general> <note> [--author X] [--scope tag1,tag2] [--namespace N] [--access LEVEL]');
+    return;
+  }
+
+  let author = process.env.SCL_AUTHOR || process.env.USER || 'unknown';
+  let scope: string[] = [];
+  const noteParts: string[] = [];
+  const policy = parseWritePolicyArgs(args, 1);
+
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === '--author' && args[i + 1]) author = args[++i];
+    else if (args[i] === '--scope' && args[i + 1]) scope = args[++i].split(',').map(s => s.trim()).filter(Boolean);
+    else if (args[i] === '--namespace' && args[i + 1]) i++;
+    else if (args[i] === '--access' && args[i + 1]) i++;
+    else noteParts.push(args[i]);
+  }
+
+  const note = noteParts.join(' ').trim();
+  if (!note) {
+    console.log('Usage: ctx pilot-observation <category> <note> [--author X] [--scope tag1,tag2] [--namespace N] [--access LEVEL]');
+    return;
+  }
+
+  const result = await post('/api/pilot-observation', { author, category, note, scope, ...policy });
+  console.log(`\n${c.green}Recorded${c.reset} ${c.dim}(${result.cid})${c.reset} ${category}`);
+}
+
 async function cmdWatchArtifacts(args: string[]) {
   let rootDir = process.cwd();
   let limit = 30;
   let intervalSeconds = 5;
   let author = process.env.SCL_AUTHOR || process.env.USER || 'unknown';
   const apply = args.includes('--apply');
+  const policy = parseWritePolicyArgs(args);
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--root' && args[i + 1]) rootDir = path.resolve(args[++i]);
@@ -709,6 +871,7 @@ async function cmdWatchArtifacts(args: string[]) {
             content,
             kind: preview.kind,
             tier: preview.tier,
+            ...policy,
             scope: preview.scope,
             source: 'artifact_file',
           });
@@ -751,6 +914,7 @@ async function cmdIngestArtifacts(args: string[]) {
   let limit = 30;
   let author = process.env.SCL_AUTHOR || process.env.USER || 'unknown';
   const apply = args.includes('--apply');
+  const policy = parseWritePolicyArgs(args);
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--root' && args[i + 1]) rootDir = path.resolve(args[++i]);
@@ -787,6 +951,7 @@ async function cmdIngestArtifacts(args: string[]) {
       content,
       kind: preview.kind,
       tier: preview.tier,
+      ...policy,
       scope: preview.scope,
       source: 'artifact_file',
     });
@@ -910,11 +1075,224 @@ async function cmdPilotMetrics() {
   console.log(`  embedding_failures      ${metrics.counters.embedding_failures}`);
 }
 
+async function cmdPilotTrends() {
+  const trends = await get('/api/pilot-trends');
+
+  console.log(`\n${c.bold}Pilot Trends${c.reset}\n`);
+  console.log(`  Evidence last 7d:       ${trends.windows.last_7d.evidence}`);
+  console.log(`  Evidence previous 7d:   ${trends.windows.previous_7d.evidence}`);
+  console.log(`  Evidence delta:         ${trends.deltas.evidence_7d_vs_prev_7d >= 0 ? '+' : ''}${trends.deltas.evidence_7d_vs_prev_7d}`);
+  console.log(`  Weekly reports last 7d: ${trends.windows.last_7d.weekly_reports}`);
+  console.log(`  Weekly delta:           ${trends.deltas.weekly_reports_7d_vs_prev_7d >= 0 ? '+' : ''}${trends.deltas.weekly_reports_7d_vs_prev_7d}`);
+  console.log(`  Observations last 7d:   ${trends.windows.last_7d.observations}`);
+  console.log(`  Observation delta:      ${trends.deltas.observations_7d_vs_prev_7d >= 0 ? '+' : ''}${trends.deltas.observations_7d_vs_prev_7d}`);
+  console.log(`  Active authors 14d:     ${trends.activity.active_authors_last_14d}`);
+  console.log(`  Active scopes 14d:      ${trends.activity.active_scopes_last_14d}`);
+  console.log(`  Review queue pressure:  ${trends.pressure.review_queue}`);
+  console.log(`  Stale-prone active:     ${trends.pressure.stale_prone_active}`);
+  console.log(`  Test noise active:      ${trends.pressure.likely_test_active}`);
+  console.log(`  Promotable active:      ${trends.pressure.promotable_active}`);
+  if (trends.latest_weekly_report) {
+    console.log(`  Latest weekly:          ${trends.latest_weekly_report.age_days}d old (${trends.latest_weekly_report.freshness})`);
+  } else {
+    console.log(`  Latest weekly:          none recorded`);
+  }
+}
+
+async function cmdTeamPilotSummary() {
+  const report = await get('/api/team-pilot-summary');
+
+  console.log(`\n${c.bold}Team Pilot Summary${c.reset}\n`);
+  const statusColor = report.status === 'healthy'
+    ? c.green
+    : report.status === 'watch'
+      ? c.yellow
+      : c.red;
+  console.log(`  Status:                ${statusColor}${report.status}${c.reset}`);
+  console.log(`  Active authors 14d:    ${report.activity.active_authors_last_14d}`);
+  console.log(`  Active scopes 14d:     ${report.activity.active_scopes_last_14d}`);
+  console.log(`  Review queue pressure: ${report.pressure.review_queue}`);
+  console.log(`  Stale-prone active:    ${report.pressure.stale_prone_active}`);
+  console.log(`  Test noise active:     ${report.pressure.likely_test_active}`);
+  console.log(`  Promotable active:     ${report.pressure.promotable_active}`);
+  if (report.cadence) {
+    console.log(`  Latest weekly:         ${report.cadence.age_days}d old (${report.cadence.freshness})`);
+  } else {
+    console.log(`  Latest weekly:         none recorded`);
+  }
+  console.log(`  Evidence delta:        ${report.trends.evidence_7d_vs_prev_7d >= 0 ? '+' : ''}${report.trends.evidence_7d_vs_prev_7d}`);
+  console.log(`  Weekly delta:          ${report.trends.weekly_reports_7d_vs_prev_7d >= 0 ? '+' : ''}${report.trends.weekly_reports_7d_vs_prev_7d}`);
+  console.log(`  Observation delta:     ${report.trends.observations_7d_vs_prev_7d >= 0 ? '+' : ''}${report.trends.observations_7d_vs_prev_7d}`);
+
+  console.log(`\n${c.bold}Why${c.reset}`);
+  for (const line of report.rationale || []) {
+    console.log(`  - ${line}`);
+  }
+
+  console.log(`\n${c.bold}Next Steps${c.reset}`);
+  for (const line of report.recommended_next_steps || []) {
+    console.log(`  - ${line}`);
+  }
+}
+
+async function cmdPilotHotspots() {
+  const report = await get('/api/pilot-hotspots');
+
+  console.log(`\n${c.bold}Pilot Hotspots${c.reset}\n`);
+
+  const printSection = (title: string, items: Array<{ label: string; count: number }>) => {
+    console.log(`${c.bold}${title}${c.reset}`);
+    if (items.length === 0) {
+      console.log(`  ${c.dim}none${c.reset}`);
+      console.log('');
+      return;
+    }
+    for (const item of items) {
+      console.log(`  ${item.label.padEnd(28)} ${String(item.count).padStart(4)}`);
+    }
+    console.log('');
+  };
+
+  printSection('Stale-Prone By Scope', (report.stale_prone_by_scope || []).map((item: any) => ({ label: item.scope, count: item.count })));
+  printSection('Likely Test By Source', (report.likely_test_by_source || []).map((item: any) => ({ label: item.source, count: item.count })));
+  printSection('Active Entries By Author', (report.active_entries_by_author || []).map((item: any) => ({ label: item.author, count: item.count })));
+  printSection('Review Queue By Scope', (report.review_queue_by_scope || []).map((item: any) => ({ label: item.scope, count: item.count })));
+}
+
+async function cmdPilotCleanupCandidates() {
+  const report = await get('/api/pilot-cleanup-candidates');
+
+  console.log(`\n${c.bold}Pilot Cleanup Candidates${c.reset}\n`);
+
+  const printEntries = (title: string, items: Array<{ cid: string; summary: string; source: string; author: string; scope: string[] }>) => {
+    console.log(`${c.bold}${title}${c.reset}`);
+    if (items.length === 0) {
+      console.log(`  ${c.dim}none${c.reset}\n`);
+      return;
+    }
+    for (const item of items) {
+      console.log(`  ${item.cid}  ${item.summary}`);
+      console.log(`    ${c.dim}${item.source} | ${item.author} | scope: ${(item.scope || []).join(', ') || 'none'}${c.reset}`);
+    }
+    console.log('');
+  };
+
+  printEntries('Likely Test Candidates', report.likely_test || []);
+  printEntries('Stale-Prone Candidates', report.stale_prone || []);
+}
+
+async function cmdPilotOperatorDigest() {
+  const report = await get('/api/pilot-operator-digest');
+  const status = report.team_status;
+
+  console.log(`\n${c.bold}Pilot Operator Digest${c.reset}\n`);
+  console.log(`  Generated:             ${new Date(report.generated_at).toLocaleString()}`);
+  console.log(`  Status:                ${status.status}`);
+  console.log(`  Active authors 14d:    ${status.activity.active_authors_last_14d}`);
+  console.log(`  Active scopes 14d:     ${status.activity.active_scopes_last_14d}`);
+  console.log(`  Review queue pressure: ${status.pressure.review_queue}`);
+  console.log(`  Stale-prone active:    ${status.pressure.stale_prone_active}`);
+  console.log(`  Test noise active:     ${status.pressure.likely_test_active}`);
+
+  console.log(`\n${c.bold}Why${c.reset}`);
+  for (const line of status.rationale || []) {
+    console.log(`  - ${line}`);
+  }
+
+  console.log(`\n${c.bold}Next Steps${c.reset}`);
+  for (const line of status.recommended_next_steps || []) {
+    console.log(`  - ${line}`);
+  }
+
+  const printCompact = (title: string, rows: string[]) => {
+    console.log(`\n${c.bold}${title}${c.reset}`);
+    if (rows.length === 0) {
+      console.log(`  ${c.dim}none${c.reset}`);
+      return;
+    }
+    for (const row of rows) {
+      console.log(`  - ${row}`);
+    }
+  };
+
+  printCompact(
+    'Hotspots',
+    [
+      ...(report.hotspots.stale_prone_by_scope || []).slice(0, 3).map((item: any) => `stale-prone scope ${item.scope}: ${item.count}`),
+      ...(report.hotspots.review_queue_by_scope || []).slice(0, 3).map((item: any) => `review scope ${item.scope}: ${item.count}`),
+    ]
+  );
+
+  printCompact(
+    'Cleanup Candidates',
+    [
+      ...(report.cleanup_candidates.likely_test || []).slice(0, 5).map((item: any) => `${item.cid} ${item.summary}`),
+      ...(report.cleanup_candidates.stale_prone || []).slice(0, 3).map((item: any) => `${item.cid} ${item.summary}`),
+    ]
+  );
+
+  printCompact(
+    'Review Candidates',
+    (report.review_candidates || []).slice(0, 6).map((item: any) =>
+      `${item.cid} ${item.summary} (${item.recommended_action}, ${item.severity}, ${(item.scope || []).join(', ') || 'unscoped'})`
+    )
+  );
+}
+
+async function cmdPilotSignals() {
+  const report = await get('/api/pilot-signals');
+  console.log(`\n${c.bold}Pilot Signals${c.reset}\n`);
+  for (const [key, value] of Object.entries(report.last_14d || {})) {
+    console.log(`  ${key.padEnd(18)} ${String(value).padStart(4)}`);
+  }
+
+  if ((report.recent_observations || []).length > 0) {
+    console.log(`\n${c.bold}Recent Observations${c.reset}`);
+    for (const item of report.recent_observations.slice(0, 6)) {
+      console.log(`  ${item.cid}  ${item.summary}`);
+      console.log(`    ${c.dim}${item.author} | scope: ${(item.scope || []).join(', ') || 'none'}${c.reset}`);
+    }
+  }
+}
+
+async function cmdPilotRetrospective(args: string[]) {
+  let scope = 'shared-context-layer';
+  let author = process.env.SCL_AUTHOR || process.env.USER || 'unknown';
+  const record = args.includes('--record');
+  const policy = parseWritePolicyArgs(args);
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--scope' && args[i + 1]) scope = args[++i];
+    else if (args[i] === '--author' && args[i + 1]) author = args[++i];
+  }
+
+  const report = await get(`/api/pilot-retrospective?scope=${encodeURIComponent(scope)}`);
+  console.log(`\n${c.bold}Pilot Retrospective${c.reset}\n`);
+  console.log(report.content);
+
+  if (!record) {
+    console.log(`\n${c.dim}Dry run only. Re-run with --record to store this retrospective in SCL.${c.reset}`);
+    return;
+  }
+
+  const result = await post('/api/record', {
+    author,
+    kind: 'insight',
+    source: 'manual',
+    ...policy,
+    scope: ['shared-context-layer', 'phase-5', 'pilot', 'retrospective'],
+    content: report.content,
+  });
+
+  console.log(`\n${c.green}Recorded${c.reset} ${c.dim}(${result.cid})${c.reset}`);
+}
+
 async function cmdPilotWeeklyReport(args: string[]) {
   let week = 'current-week';
   let author = process.env.SCL_AUTHOR || process.env.USER || 'unknown';
   let scope = 'shared-context-layer';
   const record = args.includes('--record');
+  const policy = parseWritePolicyArgs(args);
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--week' && args[i + 1]) week = args[++i];
@@ -937,6 +1315,7 @@ async function cmdPilotWeeklyReport(args: string[]) {
     author,
     kind: 'insight',
     source: 'manual',
+    ...policy,
     scope: ['shared-context-layer', 'phase-3', 'pilot', 'weekly-report'],
     content,
   });
@@ -1255,19 +1634,22 @@ ${c.bold}Usage:${c.reset}
   ctx status [scope...]                         Active work + recent decisions
   ctx conflicts [scope...]                      Unresolved contradictions
   ctx log [--limit N] [--scope tag] [--kind K]  Recent entries chronologically
+  ctx namespaces [list|add|rm]                  List or manage namespaces
+  ctx governance-summary                        Show namespace and access-level distribution
   ctx aliases [add|rm|list]                     Manage scope aliases
   ctx signals [--limit N] [--scope tag]         Voting signal analysis
   ctx observe <note>                            Record a human observation
-  ctx ingest-artifact <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--dry-run]
+  ctx pilot-observation <category> <note>       Record a structured pilot observation
+  ctx ingest-artifact <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--namespace N] [--access LEVEL] [--dry-run]
                                                Ingest a spec, roadmap, ADR, or plan as an artifact_file record
-  ctx ingest-pr-description <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--dry-run]
+  ctx ingest-pr-description <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--namespace N] [--access LEVEL] [--dry-run]
                                                Ingest a PR description or change-intent document as pr_description
-  ctx ingest-review-thread <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--dry-run]
+  ctx ingest-review-thread <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--namespace N] [--access LEVEL] [--dry-run]
                                                Ingest a review-thread summary or export as pr_review
   ctx scan-artifacts [--root DIR] [--limit N]   Discover likely artifact files in a repo
   ctx ingest-artifacts [--root DIR] [--limit N] [--author X] [--apply]
                                                Preview or bulk-ingest repo artifact files
-  ctx session-summary <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--record]
+  ctx session-summary <path> [--author X] [--scope tag1,tag2] [--kind K] [--tier T] [--namespace N] [--access LEVEL] [--record]
                                                Preview or record a reviewed session-end summary as agent_session
   ctx watch-artifacts [--root DIR] [--limit N] [--interval S] [--author X] [--apply]
                                                Watch likely artifact files and preview or ingest changes
@@ -1276,6 +1658,14 @@ ${c.bold}Usage:${c.reset}
   ctx pilot-checklist                           Show operator checks for the current pilot state
   ctx pilot-history [--limit N]                 Show recent pilot evidence and weekly reports
   ctx pilot-metrics                             Show pilot evidence totals and recent activity metrics
+  ctx pilot-trends                              Show short-window pilot activity and backlog trends
+  ctx team-pilot-summary                        Show concise overall status for the current team pilot
+  ctx pilot-hotspots                            Show where pilot noise and review pressure are concentrated
+  ctx pilot-cleanup-candidates                  Show concrete active entries driving cleanup pressure
+  ctx pilot-operator-digest                     Show a compact operator view combining status, hotspots, and cleanup candidates
+  ctx pilot-signals                             Show structured pilot signal counts and recent observations
+  ctx pilot-retrospective [--scope tag] [--author X] [--record]
+                                               Generate an end-of-pilot retrospective and optionally record it into SCL
   ctx pilot-weekly-report [--week W] [--scope tag] [--author X] [--record]
                                                 Generate a weekly pilot report and optionally record it into SCL
   ctx hygiene                                   Show data hygiene and likely test-data signals
@@ -1320,6 +1710,12 @@ async function main() {
       case 'log': case 'l':
         await cmdLog(rest);
         break;
+      case 'namespaces':
+        await cmdNamespacesManage(rest);
+        break;
+      case 'governance-summary':
+        await cmdGovernanceSummary();
+        break;
       case 'aliases': case 'alias': case 'a':
         await cmdAliases(rest);
         break;
@@ -1328,6 +1724,9 @@ async function main() {
         break;
       case 'observe': case 'o': case 'note':
         await cmdObserve(rest);
+        break;
+      case 'pilot-observation':
+        await cmdPilotObservation(rest);
         break;
       case 'ingest-artifact':
         await cmdIngestArtifact(rest);
@@ -1364,6 +1763,27 @@ async function main() {
         break;
       case 'pilot-metrics':
         await cmdPilotMetrics();
+        break;
+      case 'pilot-trends':
+        await cmdPilotTrends();
+        break;
+      case 'team-pilot-summary':
+        await cmdTeamPilotSummary();
+        break;
+      case 'pilot-hotspots':
+        await cmdPilotHotspots();
+        break;
+      case 'pilot-cleanup-candidates':
+        await cmdPilotCleanupCandidates();
+        break;
+      case 'pilot-operator-digest':
+        await cmdPilotOperatorDigest();
+        break;
+      case 'pilot-signals':
+        await cmdPilotSignals();
+        break;
+      case 'pilot-retrospective':
+        await cmdPilotRetrospective(rest);
         break;
       case 'pilot-weekly-report':
         await cmdPilotWeeklyReport(rest);

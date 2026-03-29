@@ -38,6 +38,7 @@ DEFINE FIELD IF NOT EXISTS ingested_at ON context_node TYPE datetime;
 
 -- Metadata
 DEFINE FIELD IF NOT EXISTS scope ON context_node TYPE array<string>;
+DEFINE FIELD IF NOT EXISTS namespace ON context_node TYPE string DEFAULT 'default';
 DEFINE FIELD IF NOT EXISTS expiry ON context_node TYPE option<datetime>;
 DEFINE FIELD IF NOT EXISTS access_level ON context_node TYPE string
   DEFAULT 'internal'
@@ -48,6 +49,7 @@ DEFINE INDEX IF NOT EXISTS idx_tier ON context_node FIELDS tier;
 DEFINE INDEX IF NOT EXISTS idx_trust ON context_node FIELDS trust;
 DEFINE INDEX IF NOT EXISTS idx_kind ON context_node FIELDS kind;
 DEFINE INDEX IF NOT EXISTS idx_scope ON context_node FIELDS scope;
+DEFINE INDEX IF NOT EXISTS idx_namespace ON context_node FIELDS namespace;
 DEFINE INDEX IF NOT EXISTS idx_occurred ON context_node FIELDS occurred_at;
 
 -- DAG relationship edges
@@ -71,6 +73,14 @@ DEFINE FIELD IF NOT EXISTS usage_count ON scope_alias TYPE int DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS created_at ON scope_alias TYPE datetime;
 DEFINE INDEX IF NOT EXISTS idx_alias ON scope_alias FIELDS alias UNIQUE;
 DEFINE INDEX IF NOT EXISTS idx_canonical ON scope_alias FIELDS canonical;
+
+-- Namespace registry
+DEFINE TABLE IF NOT EXISTS namespace_registry SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS namespace ON namespace_registry TYPE string;
+DEFINE FIELD IF NOT EXISTS description ON namespace_registry TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS owner ON namespace_registry TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS created_at ON namespace_registry TYPE datetime;
+DEFINE INDEX IF NOT EXISTS idx_namespace_registry ON namespace_registry FIELDS namespace UNIQUE;
 
 -- Scope co-occurrence tracking (for alias learning)
 DEFINE TABLE IF NOT EXISTS scope_cooccurrence SCHEMAFULL;
@@ -120,4 +130,6 @@ export const SCHEMA_UPDATES = [
   `DEFINE FIELD OVERWRITE access_level ON context_node TYPE string
     DEFAULT 'internal'
     ASSERT $value IN ['public', 'internal', 'confidential', 'restricted']`,
+  `DEFINE FIELD OVERWRITE namespace ON context_node TYPE string
+    DEFAULT 'default'`,
 ];

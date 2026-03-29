@@ -42,6 +42,7 @@ export interface ContextNodeInput {
   content: string;
   kind: Kind;
   tier?: Tier;
+  namespace?: string;
   scope?: string[];
   relates_to?: string[];
   supersedes?: string;
@@ -64,6 +65,7 @@ export interface ContextNode {
   occurred_at: string;
   ingested_at: string;
   scope: string[];
+  namespace: string;
   expiry: string | null;
   access_level: AccessLevel;
 }
@@ -134,6 +136,17 @@ let aliasCacheLoaded = false;
 const COOCCURRENCE_THRESHOLD = 3;
 
 const AUTO_ALIAS_STOPWORDS = new Set(['service', 'svc', 'module', 'system', 'api']);
+
+function normalizeNamespace(namespace?: string): string {
+  const normalized = (namespace || 'default').trim().toLowerCase().replace(/[^a-z0-9:_-]+/g, '-');
+  return normalized || 'default';
+}
+
+function allowedAccessLevels(accessMax?: AccessLevel): AccessLevel[] {
+  const order: AccessLevel[] = ['public', 'internal', 'confidential', 'restricted'];
+  const idx = accessMax ? order.indexOf(accessMax) : order.indexOf('internal');
+  return order.slice(0, idx >= 0 ? idx + 1 : 2);
+}
 
 function normalizeAliasToken(token: string): string {
   const trimmed = token.trim().toLowerCase();
@@ -600,7 +613,11 @@ export function classifyCurationPolicy(node: ContextNode): {
 }
 
 export function isLikelyPilotNoise(node: ContextNode): boolean {
+  const metaPattern = /^(phase \d+ .* tranche:|complete phase \d+|pilot weekly report for |likely test noise active:|stale-prone active:|review queue:|trace backlog:)/i;
   const testLikePattern = /(^test[-_:])|\b(test data|demo|sample|dummy|placeholder|fixture|throwaway)\b/i;
+  if ((node.scope || []).includes('weekly-report')) return false;
+  if ((node.scope || []).includes('pilot') && (node.scope || []).includes('execution')) return false;
+  if (metaPattern.test(node.summary || '') || metaPattern.test(node.content || '')) return false;
   if ((node.scope || []).includes('observations')) return true;
   if ((node.scope || []).some(tag => /^test/i.test(tag))) return true;
   return testLikePattern.test(node.summary || '') || testLikePattern.test(node.content || '');
@@ -659,6 +676,7 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
   const cid = computeCid(input.content, input.author, now);
   const resolvedSource = input.source || 'agent_session';
   const summary = generateSummary(input.content, resolvedSource);
+  const namespace = normalizeNamespace(input.namespace);
   const normalizedScope = normalizeScope(input.scope || []);
 
   // --- L0 scope uniqueness enforcement ---
@@ -668,8 +686,8 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
   if (tier === 'L0' && normalizedScope.length > 0) {
     const expandedScope = expandScopeForQuery(normalizedScope);
     const [existingL0] = await db.query<[ContextNode[]]>(
-      `SELECT * FROM context_node WHERE tier = 'L0' AND trust != 'stale' AND scope CONTAINSANY $scope`,
-      { scope: expandedScope }
+      `SELECT * FROM context_node WHERE tier = 'L0' AND trust != 'stale' AND namespace = $namespace AND scope CONTAINSANY $scope`,
+      { namespace, scope: expandedScope }
     );
     if (existingL0 && existingL0.length > 0) {
       // Auto-supersede existing L0 nodes in this scope
@@ -707,6 +725,7 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
       occurred_at = $occurred_at,
       ingested_at = $ingested_at,
       scope = $scope,
+      namespace = $namespace,
       access_level = $access_level`,
     {
       cid,
@@ -721,6 +740,7 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
       occurred_at: new DateTime(now),
       ingested_at: new DateTime(now),
       scope: normalizedScope,
+      namespace,
       access_level: input.access || 'internal',
     }
   );
@@ -773,7 +793,7 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
   }
 
   // Detect semantic conflicts — check existing nodes in same scope
-  const conflicts = await detectConflicts(cid, embedding, normalizedScope, nodeId, input.author, input.kind, input.source);
+  const conflicts = await detectConflicts(cid, embedding, normalizedScope, namespace, nodeId, input.author, input.kind, input.source);
 
   // Track scope co-occurrence for alias learning
   await trackCooccurrence(normalizedScope);
@@ -807,6 +827,7 @@ async function detectConflicts(
   newCid: string,
   newEmbedding: number[],
   scope: string[],
+  namespace: string,
   newNodeId: string,
   author: string,
   kind: Kind,
@@ -825,11 +846,11 @@ async function detectConflicts(
 
   if (scope.length > 0) {
     const expandedScope = expandScopeForQuery(scope);
-    query = `SELECT * FROM context_node WHERE cid != $cid AND scope CONTAINSANY $scope AND trust != 'stale' LIMIT ${CONFLICT_SCAN_LIMIT}`;
-    params = { cid: newCid, scope: expandedScope };
+    query = `SELECT * FROM context_node WHERE cid != $cid AND namespace = $namespace AND scope CONTAINSANY $scope AND trust != 'stale' LIMIT ${CONFLICT_SCAN_LIMIT}`;
+    params = { cid: newCid, namespace, scope: expandedScope };
   } else {
-    query = `SELECT * FROM context_node WHERE cid != $cid AND trust != 'stale' LIMIT ${CONFLICT_SCAN_LIMIT}`;
-    params = { cid: newCid };
+    query = `SELECT * FROM context_node WHERE cid != $cid AND namespace = $namespace AND trust != 'stale' LIMIT ${CONFLICT_SCAN_LIMIT}`;
+    params = { cid: newCid, namespace };
   }
 
   const [candidates] = await db.query<[ContextNode[]]>(query, params);
@@ -889,6 +910,8 @@ export async function queryContextDetailed(opts: {
   query: string;
   tiers?: Tier[];
   trust_min?: Trust;
+  namespace?: string;
+  access_max?: AccessLevel;
   scope?: string[];
   since?: string;
   limit?: number;
@@ -911,6 +934,11 @@ export async function queryContextDetailed(opts: {
   // Build filter conditions
   const conditions: string[] = ["trust != 'stale'"];
   const params: Record<string, unknown> = {};
+
+  conditions.push('namespace = $namespace');
+  params.namespace = normalizeNamespace(opts.namespace);
+  conditions.push('access_level IN $allowed_access');
+  params.allowed_access = allowedAccessLevels(opts.access_max);
 
   if (opts.tiers && opts.tiers.length > 0) {
     conditions.push('tier IN $tiers');
@@ -1029,6 +1057,8 @@ export async function queryContext(opts: {
   query: string;
   tiers?: Tier[];
   trust_min?: Trust;
+  namespace?: string;
+  access_max?: AccessLevel;
   scope?: string[];
   since?: string;
   limit?: number;
@@ -1150,6 +1180,7 @@ function getPrevTrust(current: Trust): Trust {
 }
 
 export async function getConflicts(opts?: {
+  namespace?: string;
   scope?: string[];
   include_resolved?: boolean;
 }): Promise<{
@@ -1167,10 +1198,10 @@ export async function getConflicts(opts?: {
   const [edges] = await db.query<[any[]]>(
     `SELECT *, in.cid AS in_cid, in.content AS in_content, in.summary AS in_summary,
             in.tier AS in_tier, in.trust AS in_trust, in.kind AS in_kind,
-            in.author AS in_author, in.scope AS in_scope, in.occurred_at AS in_occurred_at,
+            in.author AS in_author, in.scope AS in_scope, in.occurred_at AS in_occurred_at, in.namespace AS in_namespace,
             out.cid AS out_cid, out.content AS out_content, out.summary AS out_summary,
             out.tier AS out_tier, out.trust AS out_trust, out.kind AS out_kind,
-            out.author AS out_author, out.scope AS out_scope, out.occurred_at AS out_occurred_at
+            out.author AS out_author, out.scope AS out_scope, out.occurred_at AS out_occurred_at, out.namespace AS out_namespace
      FROM conflicts_with
      ORDER BY similarity DESC
      LIMIT 50`
@@ -1185,6 +1216,10 @@ export async function getConflicts(opts?: {
       // Filter out conflicts where either node is stale (resolved)
       if (!opts?.include_resolved) {
         if (edge.in_trust === 'stale' || edge.out_trust === 'stale') return false;
+      }
+      if (opts?.namespace) {
+        const namespace = normalizeNamespace(opts.namespace);
+        if ((edge.in_namespace || 'default') !== namespace || (edge.out_namespace || 'default') !== namespace) return false;
       }
       // Filter by scope if provided
       if (opts?.scope && opts.scope.length > 0) {
@@ -1208,6 +1243,7 @@ export async function getConflicts(opts?: {
         kind: edge.out_kind,
         author: edge.out_author,
         scope: edge.out_scope,
+        namespace: edge.out_namespace || 'default',
         occurred_at: edge.out_occurred_at,
       } as ContextNode,
       node_b: {
@@ -1219,6 +1255,7 @@ export async function getConflicts(opts?: {
         kind: edge.in_kind,
         author: edge.in_author,
         scope: edge.in_scope,
+        namespace: edge.in_namespace || 'default',
         occurred_at: edge.in_occurred_at,
       } as ContextNode,
       similarity: edge.similarity || 0,
@@ -1346,12 +1383,17 @@ export async function resolveConflict(opts: {
 }
 
 export async function getStatus(opts?: {
+  namespace?: string;
+  access_max?: AccessLevel;
   scope?: string[];
 }): Promise<{ active_work: ContextNode[]; recent_decisions: ContextNode[] }> {
   const db = await getDbImpl();
 
   let scopeFilter = '';
-  const params: Record<string, unknown> = {};
+  const params: Record<string, unknown> = {
+    namespace: normalizeNamespace(opts?.namespace),
+    allowed_access: allowedAccessLevels(opts?.access_max),
+  };
 
   if (opts?.scope && opts.scope.length > 0) {
     const expandedScope = expandScopeForQuery(opts.scope);
@@ -1361,14 +1403,14 @@ export async function getStatus(opts?: {
 
   // Active L2 work items
   const [activeWork] = await db.query<[ContextNode[]]>(
-    `SELECT * FROM context_node WHERE tier = 'L2' AND trust != 'stale' ${scopeFilter} ORDER BY occurred_at DESC LIMIT 20`,
+    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L2' AND trust != 'stale' ${scopeFilter} ORDER BY occurred_at DESC LIMIT 20`,
     params
   );
 
   // Recent L1 decisions (last 24 hours)
   const oneDayAgo = new DateTime(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
   const [recentDecisions] = await db.query<[ContextNode[]]>(
-    `SELECT * FROM context_node WHERE tier = 'L1' AND trust != 'stale' AND occurred_at >= $since ${scopeFilter} ORDER BY occurred_at DESC LIMIT 20`,
+    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L1' AND trust != 'stale' AND occurred_at >= $since ${scopeFilter} ORDER BY occurred_at DESC LIMIT 20`,
     { ...params, since: oneDayAgo }
   );
 
@@ -1379,6 +1421,8 @@ export async function getStatus(opts?: {
 }
 
 export async function initSession(opts?: {
+  namespace?: string;
+  access_max?: AccessLevel;
   scope?: string[];
   max_tokens?: number;
   agent?: string;
@@ -1392,7 +1436,10 @@ export async function initSession(opts?: {
   const db = await getDbImpl();
 
   let scopeFilter = '';
-  const params: Record<string, unknown> = {};
+  const params: Record<string, unknown> = {
+    namespace: normalizeNamespace(opts?.namespace),
+    allowed_access: allowedAccessLevels(opts?.access_max),
+  };
 
   if (opts?.scope && opts.scope.length > 0) {
     const expandedScope = expandScopeForQuery(opts.scope);
@@ -1402,25 +1449,25 @@ export async function initSession(opts?: {
 
   // L0 architecture — always loaded
   const [architecture] = await db.query<[ContextNode[]]>(
-    `SELECT * FROM context_node WHERE tier = 'L0' AND trust != 'stale' ${scopeFilter} ORDER BY occurred_at DESC`,
+    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L0' AND trust != 'stale' ${scopeFilter} ORDER BY occurred_at DESC`,
     params
   );
 
   // L1 recent decisions relevant to scope
   const oneWeekAgo = new DateTime(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString());
   const [recentDecisions] = await db.query<[ContextNode[]]>(
-    `SELECT * FROM context_node WHERE tier = 'L1' AND trust != 'stale' AND occurred_at >= $since ${scopeFilter} ORDER BY occurred_at DESC LIMIT 10`,
+    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L1' AND trust != 'stale' AND occurred_at >= $since ${scopeFilter} ORDER BY occurred_at DESC LIMIT 10`,
     { ...params, since: oneWeekAgo }
   );
 
   // L2 active work by other agents in overlapping scope
   const [activeWork] = await db.query<[ContextNode[]]>(
-    `SELECT * FROM context_node WHERE tier = 'L2' AND trust != 'stale' ${scopeFilter} ORDER BY occurred_at DESC LIMIT 10`,
+    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L2' AND trust != 'stale' ${scopeFilter} ORDER BY occurred_at DESC LIMIT 10`,
     params
   );
 
   // Unresolved conflicts
-  const { conflicts: conflictList } = await getConflicts({ scope: opts?.scope });
+  const { conflicts: conflictList } = await getConflicts({ namespace: opts?.namespace, scope: opts?.scope });
 
   const conflicts: ConflictPair[] = conflictList.map(c => ({
     node_a: c.node_a,
@@ -1459,6 +1506,8 @@ export async function initSession(opts?: {
 
 export async function getRecentEntries(opts?: {
   limit?: number;
+  namespace?: string;
+  access_max?: AccessLevel;
   scope?: string[];
   kind?: Kind;
   include_stale?: boolean;
@@ -1467,6 +1516,11 @@ export async function getRecentEntries(opts?: {
   const db = await getDbImpl();
   const conditions: string[] = [];
   const params: Record<string, unknown> = {};
+
+  conditions.push('namespace = $namespace');
+  params.namespace = normalizeNamespace(opts?.namespace);
+  conditions.push('access_level IN $allowed_access');
+  params.allowed_access = allowedAccessLevels(opts?.access_max);
 
   if (!opts?.include_stale) {
     conditions.push("trust != 'stale'");
@@ -1497,6 +1551,61 @@ export async function getRecentEntries(opts?: {
   );
 
   return results || [];
+}
+
+export async function listNamespaces(): Promise<Array<{ namespace: string; count: number }>> {
+  const db = await getDbImpl();
+  const [rows] = await db.query<[Array<{ namespace?: string; count?: number }> ]>(
+    `SELECT namespace, count() AS count FROM context_node GROUP BY namespace ORDER BY count DESC LIMIT 50`
+  );
+  const merged = new Map<string, number>();
+  for (const row of rows || []) {
+    const namespace = normalizeNamespace(row.namespace);
+    merged.set(namespace, (merged.get(namespace) || 0) + (row.count || 0));
+  }
+  return [...merged.entries()]
+    .map(([namespace, count]) => ({ namespace, count }))
+    .sort((a, b) => b.count - a.count || a.namespace.localeCompare(b.namespace));
+}
+
+export async function addNamespace(namespace: string, description?: string, owner?: string): Promise<void> {
+  const db = await getDbImpl();
+  const normalized = normalizeNamespace(namespace);
+  const [existing] = await db.query<[any[]]>(
+    `SELECT * FROM namespace_registry WHERE namespace = $namespace`,
+    { namespace: normalized }
+  );
+
+  if (existing && existing.length > 0) {
+    await db.query(
+      `UPDATE namespace_registry SET description = $description, owner = $owner WHERE namespace = $namespace`,
+      { namespace: normalized, description: description || null, owner: owner || null }
+    );
+  } else {
+    await db.query(
+      `CREATE namespace_registry SET namespace = $namespace, description = $description, owner = $owner, created_at = $now`,
+      { namespace: normalized, description: description || null, owner: owner || null, now: new DateTime(new Date().toISOString()) }
+    );
+  }
+}
+
+export async function removeNamespace(namespace: string): Promise<boolean> {
+  const db = await getDbImpl();
+  const normalized = normalizeNamespace(namespace);
+  await db.query(`DELETE FROM namespace_registry WHERE namespace = $namespace`, { namespace: normalized });
+  return true;
+}
+
+export async function listNamespaceRegistry(): Promise<Array<{ namespace: string; description: string | null; owner: string | null }>> {
+  const db = await getDbImpl();
+  const [rows] = await db.query<[any[]]>(
+    `SELECT namespace, description, owner FROM namespace_registry ORDER BY namespace`
+  );
+  return (rows || []).map(row => ({
+    namespace: normalizeNamespace(row.namespace),
+    description: row.description || null,
+    owner: row.owner || null,
+  }));
 }
 
 export async function resummarizeEntries(opts?: {
@@ -1668,11 +1777,15 @@ export async function getReviewQueue(opts?: {
   const excludedSources = opts?.exclude_sources && opts.exclude_sources.length > 0 ? new Set(opts.exclude_sources) : null;
   const allowedPolicies = opts?.policies && opts.policies.length > 0 ? new Set(opts.policies) : null;
   const allowedActions = opts?.actions && opts.actions.length > 0 ? new Set(opts.actions) : null;
+  const isPilotMetaRecord = (node: ContextNode) =>
+    (node.scope || []).includes('weekly-report') ||
+    ((node.scope || []).includes('pilot') && (node.scope || []).includes('execution'));
   const items = entries
     .filter(node => {
       if (allowedSources && !allowedSources.has(node.source)) return false;
       if (excludedSources && excludedSources.has(node.source)) return false;
       if (opts?.pilot_mode && isLikelyPilotNoise(node)) return false;
+      if (opts?.pilot_mode && isPilotMetaRecord(node)) return false;
       return true;
     })
     .map(node => {

@@ -152,6 +152,7 @@ function makeNode(overrides: Partial<ContextNode> = {}): ContextNode {
     occurred_at: '2026-03-28T00:00:00.000Z',
     ingested_at: '2026-03-28T00:00:00.000Z',
     scope: [],
+    namespace: 'default',
     expiry: null,
     access_level: 'internal',
     ...overrides,

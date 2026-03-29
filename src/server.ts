@@ -28,6 +28,10 @@ import {
   addAlias,
   removeAlias,
   listAliases,
+  listNamespaces,
+  addNamespace,
+  removeNamespace,
+  listNamespaceRegistry,
   type Kind,
   type Tier,
   type Trust,
@@ -102,6 +106,43 @@ async function runDoctor(): Promise<{
     version: '0.2.0',
     checks,
     metrics: getMetricsSnapshot(),
+  };
+}
+
+async function runGovernanceSummary(): Promise<{
+  ok: boolean;
+  namespaces: Array<{ namespace: string; count: number }>;
+  access_levels: Array<{ access_level: string; count: number }>;
+  namespace_access_matrix: Array<{ namespace: string; access_level: string; count: number }>;
+}> {
+  const db = await getDb();
+  const namespaces = await listNamespaces();
+
+  const [accessRows] = await db.query<[Array<{ access_level?: string; count?: number }> ]>(
+    `SELECT access_level, count() AS count FROM context_node GROUP BY access_level ORDER BY count DESC`
+  );
+  const [matrixRows] = await db.query<[Array<{ namespace?: string; access_level?: string; count?: number }> ]>(
+    `SELECT namespace, access_level, count() AS count FROM context_node GROUP BY namespace, access_level ORDER BY namespace, access_level`
+  );
+  const mergedMatrix = new Map<string, number>();
+  for (const row of matrixRows || []) {
+    const namespace = (row.namespace || 'default').trim().toLowerCase() || 'default';
+    const accessLevel = row.access_level || 'internal';
+    const key = `${namespace}::${accessLevel}`;
+    mergedMatrix.set(key, (mergedMatrix.get(key) || 0) + (row.count || 0));
+  }
+
+  return {
+    ok: true,
+    namespaces,
+    access_levels: (accessRows || []).map(row => ({
+      access_level: row.access_level || 'internal',
+      count: row.count || 0,
+    })),
+    namespace_access_matrix: [...mergedMatrix.entries()].map(([key, count]) => {
+      const [namespace, access_level] = key.split('::');
+      return { namespace, access_level, count };
+    }),
   };
 }
 
@@ -268,6 +309,393 @@ async function runPilotMetrics(): Promise<{
   };
 }
 
+async function runPilotSignals(): Promise<{
+  ok: boolean;
+  last_14d: Record<string, number>;
+  recent_observations: Array<{ cid: string; summary: string; occurred_at: string; scope: string[]; author: string }>;
+}> {
+  const since = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+  const entries = await getRecentEntries({ limit: 120, since, scope: ['pilot', 'observations'] });
+  const observationEntries = entries.filter(entry => isPilotEvidenceEntry(entry) && entry.scope.includes('observations'));
+  const counters: Record<string, number> = {
+    helped: 0,
+    hurt: 0,
+    false_positive: 0,
+    missing_context: 0,
+    cleanup: 0,
+    promotion: 0,
+    general: 0,
+  };
+
+  for (const entry of observationEntries) {
+    const matched = Object.keys(counters).find(key => entry.scope.includes(key));
+    if (matched) counters[matched] += 1;
+    else counters.general += 1;
+  }
+
+  return {
+    ok: true,
+    last_14d: counters,
+    recent_observations: observationEntries.slice(0, 10).map(entry => ({
+      cid: entry.cid,
+      summary: entry.summary || entry.content.slice(0, 120),
+      occurred_at: entry.occurred_at,
+      scope: entry.scope || [],
+      author: entry.author,
+    })),
+  };
+}
+
+async function runPilotTrends(): Promise<{
+  ok: boolean;
+  windows: {
+    last_7d: { evidence: number; weekly_reports: number; observations: number };
+    previous_7d: { evidence: number; weekly_reports: number; observations: number };
+    last_30d: { evidence: number; weekly_reports: number; observations: number };
+  };
+  deltas: {
+    evidence_7d_vs_prev_7d: number;
+    weekly_reports_7d_vs_prev_7d: number;
+    observations_7d_vs_prev_7d: number;
+  };
+  activity: {
+    active_authors_last_14d: number;
+    active_scopes_last_14d: number;
+  };
+  pressure: {
+    review_queue: number;
+    stale_prone_active: number;
+    likely_test_active: number;
+    promotable_active: number;
+  };
+  latest_weekly_report: Awaited<ReturnType<typeof runPilotSummary>>['latest_weekly_report'];
+}> {
+  const now = Date.now();
+  const dayMs = 24 * 60 * 60 * 1000;
+  const sevenDaysMs = 7 * dayMs;
+  const fourteenDaysMs = 14 * dayMs;
+  const thirtyDaysMs = 30 * dayMs;
+
+  const [entries, summary] = await Promise.all([
+    getRecentEntries({ limit: 300, include_stale: true, since: new Date(now - thirtyDaysMs).toISOString() }),
+    runPilotSummary(),
+  ]);
+
+  const activePilotEvidence = entries.filter(isPilotEvidenceEntry);
+  const last7 = activePilotEvidence.filter(entry => now - new Date(entry.occurred_at).getTime() <= sevenDaysMs);
+  const previous7 = activePilotEvidence.filter(entry => {
+    const age = now - new Date(entry.occurred_at).getTime();
+    return age > sevenDaysMs && age <= fourteenDaysMs;
+  });
+  const last30 = activePilotEvidence.filter(entry => now - new Date(entry.occurred_at).getTime() <= thirtyDaysMs);
+  const recentEntries = entries.filter(entry => entry.trust !== 'stale' && now - new Date(entry.occurred_at).getTime() <= fourteenDaysMs);
+
+  const countKinds = (bucket: typeof activePilotEvidence) => ({
+    evidence: bucket.length,
+    weekly_reports: bucket.filter(entry => entry.scope.includes('weekly-report') || (entry.summary || entry.content).startsWith('Pilot weekly report for ')).length,
+    observations: bucket.filter(entry => entry.scope.includes('observations')).length,
+  });
+
+  const last7Counts = countKinds(last7);
+  const previous7Counts = countKinds(previous7);
+  const last30Counts = countKinds(last30);
+
+  return {
+    ok: true,
+    windows: {
+      last_7d: last7Counts,
+      previous_7d: previous7Counts,
+      last_30d: last30Counts,
+    },
+    deltas: {
+      evidence_7d_vs_prev_7d: last7Counts.evidence - previous7Counts.evidence,
+      weekly_reports_7d_vs_prev_7d: last7Counts.weekly_reports - previous7Counts.weekly_reports,
+      observations_7d_vs_prev_7d: last7Counts.observations - previous7Counts.observations,
+    },
+    activity: {
+      active_authors_last_14d: new Set(recentEntries.map(entry => entry.author).filter(Boolean)).size,
+      active_scopes_last_14d: new Set(recentEntries.flatMap(entry => entry.scope || []).filter(Boolean)).size,
+    },
+    pressure: {
+      review_queue: summary.review_queue.items.length,
+      stale_prone_active: summary.hygiene.stale_prone_entries_active,
+      likely_test_active: summary.hygiene.likely_test_entries_active,
+      promotable_active: summary.promotable_queue.items.length,
+    },
+    latest_weekly_report: summary.latest_weekly_report,
+  };
+}
+
+async function runTeamPilotSummary(): Promise<{
+  ok: boolean;
+  status: 'healthy' | 'watch' | 'at_risk';
+  rationale: string[];
+  recommended_next_steps: string[];
+  activity: Awaited<ReturnType<typeof runPilotTrends>>['activity'];
+  pressure: Awaited<ReturnType<typeof runPilotTrends>>['pressure'];
+  cadence: Awaited<ReturnType<typeof runPilotSummary>>['latest_weekly_report'];
+  trends: Awaited<ReturnType<typeof runPilotTrends>>['deltas'];
+}> {
+  const [summary, trends] = await Promise.all([
+    runPilotSummary(),
+    runPilotTrends(),
+  ]);
+
+  const rationale: string[] = [];
+  const nextSteps: string[] = [];
+  let riskScore = 0;
+
+  if (!summary.ok) {
+    riskScore += 3;
+    rationale.push('Service health is degraded.');
+    nextSteps.push('Restore service health before interpreting pilot results.');
+  }
+  if (!summary.latest_weekly_report || summary.latest_weekly_report.freshness === 'stale') {
+    riskScore += 2;
+    rationale.push('Weekly pilot evidence cadence is stale or missing.');
+    nextSteps.push('Record a current weekly pilot report.');
+  } else if (summary.latest_weekly_report.freshness === 'aging') {
+    riskScore += 1;
+    rationale.push('Weekly pilot evidence is aging and should be refreshed soon.');
+  }
+  if (summary.review_queue.items.length > 5) {
+    riskScore += 2;
+    rationale.push(`Review queue pressure is elevated (${summary.review_queue.items.length} items).`);
+    nextSteps.push('Triage the current review queue and close low-confidence items.');
+  } else if (summary.review_queue.items.length > 0) {
+    riskScore += 1;
+    rationale.push(`Review queue still has ${summary.review_queue.items.length} actionable items.`);
+  }
+  if (summary.hygiene.stale_prone_entries_active > 10) {
+    riskScore += 2;
+    rationale.push(`Stale-prone trace backlog remains high (${summary.hygiene.stale_prone_entries_active}).`);
+    nextSteps.push('Use cleanup controls to reduce stale-prone residue in active views.');
+  }
+  if (summary.hygiene.likely_test_entries_active > 0) {
+    riskScore += 2;
+    rationale.push(`Likely test/demo noise is still active (${summary.hygiene.likely_test_entries_active}).`);
+    nextSteps.push('Run hygiene cleanup on likely test/demo records.');
+  }
+  if (trends.deltas.evidence_7d_vs_prev_7d < 0) {
+    riskScore += 1;
+    rationale.push('Pilot evidence creation slowed compared with the previous week.');
+    nextSteps.push('Check whether participants are still using SCL during normal work.');
+  } else if (trends.deltas.evidence_7d_vs_prev_7d > 0) {
+    rationale.push('Pilot evidence creation is improving week over week.');
+  }
+  if (trends.activity.active_authors_last_14d < 2) {
+    riskScore += 1;
+    rationale.push('Very few active authors are visible in the recent pilot window.');
+    nextSteps.push('Increase participation breadth before drawing broad conclusions.');
+  }
+
+  if (nextSteps.length === 0) {
+    nextSteps.push('Continue the weekly pilot loop and keep collecting concrete value examples.');
+  }
+  if (rationale.length === 0) {
+    rationale.push('Pilot signals look stable with no immediate operational pressure.');
+  }
+
+  const status = riskScore >= 5 ? 'at_risk' : riskScore >= 2 ? 'watch' : 'healthy';
+
+  return {
+    ok: true,
+    status,
+    rationale,
+    recommended_next_steps: nextSteps.slice(0, 5),
+    activity: trends.activity,
+    pressure: trends.pressure,
+    cadence: summary.latest_weekly_report,
+    trends: trends.deltas,
+  };
+}
+
+async function runPilotHotspots(): Promise<{
+  ok: boolean;
+  stale_prone_by_scope: Array<{ scope: string; count: number }>;
+  likely_test_by_source: Array<{ source: string; count: number }>;
+  active_entries_by_author: Array<{ author: string; count: number }>;
+  review_queue_by_scope: Array<{ scope: string; count: number }>;
+}> {
+  const actionableSince = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+  const [entries, reviewQueue] = await Promise.all([
+    getRecentEntries({ limit: 300, include_stale: false, since: actionableSince }),
+    getReviewQueue({ limit: 100, since: actionableSince, exclude_sources: ['git_commit'], pilot_mode: true }),
+  ]);
+
+  const bump = (map: Map<string, number>, key: string | undefined) => {
+    if (!key) return;
+    map.set(key, (map.get(key) || 0) + 1);
+  };
+  const toSorted = (map: Map<string, number>) =>
+    [...map.entries()]
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+      .slice(0, 8);
+
+  const staleProneByScope = new Map<string, number>();
+  const likelyTestBySource = new Map<string, number>();
+  const activeEntriesByAuthor = new Map<string, number>();
+  const reviewQueueByScope = new Map<string, number>();
+
+  for (const entry of entries) {
+    bump(activeEntriesByAuthor, entry.author || 'unknown');
+    if (classifyCurationPolicy(entry).policy === 'stale_prone') {
+      const scopes = entry.scope.length > 0 ? entry.scope : ['unscoped'];
+      for (const scope of scopes) bump(staleProneByScope, scope);
+    }
+    if (isLikelyPilotNoise(entry) && classifyCurationPolicy(entry).policy !== 'durable') {
+      bump(likelyTestBySource, entry.source);
+    }
+  }
+
+  for (const item of reviewQueue.items) {
+    const scopes = item.node.scope.length > 0 ? item.node.scope : ['unscoped'];
+    for (const scope of scopes) bump(reviewQueueByScope, scope);
+  }
+
+  return {
+    ok: true,
+    stale_prone_by_scope: toSorted(staleProneByScope).map(({ name, count }) => ({ scope: name, count })),
+    likely_test_by_source: toSorted(likelyTestBySource).map(({ name, count }) => ({ source: name, count })),
+    active_entries_by_author: toSorted(activeEntriesByAuthor).map(({ name, count }) => ({ author: name, count })),
+    review_queue_by_scope: toSorted(reviewQueueByScope).map(({ name, count }) => ({ scope: name, count })),
+  };
+}
+
+async function runPilotCleanupCandidates(): Promise<{
+  ok: boolean;
+  likely_test: Array<{ cid: string; summary: string; source: string; author: string; scope: string[] }>;
+  stale_prone: Array<{ cid: string; summary: string; source: string; author: string; scope: string[] }>;
+}> {
+  const actionableSince = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+  const entries = await getRecentEntries({ limit: 300, include_stale: false, since: actionableSince });
+
+  const formatEntry = (entry: Awaited<ReturnType<typeof getRecentEntries>>[number]) => ({
+    cid: entry.cid,
+    summary: entry.summary || entry.content.slice(0, 120),
+    source: entry.source,
+    author: entry.author,
+    scope: entry.scope || [],
+  });
+
+  const likelyTest = entries
+    .filter(entry => isLikelyPilotNoise(entry) && classifyCurationPolicy(entry).policy !== 'durable')
+    .slice(0, 12)
+    .map(formatEntry);
+
+  const staleProne = entries
+    .filter(entry => classifyCurationPolicy(entry).policy === 'stale_prone')
+    .slice(0, 12)
+    .map(formatEntry);
+
+  return {
+    ok: true,
+    likely_test: likelyTest,
+    stale_prone: staleProne,
+  };
+}
+
+async function runPilotOperatorDigest(): Promise<{
+  ok: boolean;
+  generated_at: string;
+  team_status: Awaited<ReturnType<typeof runTeamPilotSummary>>;
+  hotspots: Awaited<ReturnType<typeof runPilotHotspots>>;
+  cleanup_candidates: Awaited<ReturnType<typeof runPilotCleanupCandidates>>;
+  review_candidates: Array<{
+    cid: string;
+    summary: string;
+    recommended_action: 'review' | 'promote' | 'stale';
+    severity: 'low' | 'medium' | 'high';
+    scope: string[];
+    source: string;
+  }>;
+}> {
+  const [teamStatus, hotspots, cleanupCandidates, reviewQueue] = await Promise.all([
+    runTeamPilotSummary(),
+    runPilotHotspots(),
+    runPilotCleanupCandidates(),
+    getReviewQueue({ limit: 8, exclude_sources: ['git_commit'], pilot_mode: true }),
+  ]);
+
+  return {
+    ok: true,
+    generated_at: new Date().toISOString(),
+    team_status: teamStatus,
+    hotspots,
+    cleanup_candidates: cleanupCandidates,
+    review_candidates: reviewQueue.items.map(item => ({
+      cid: item.node.cid,
+      summary: item.node.summary || item.node.content.slice(0, 120),
+      recommended_action: item.recommended_action,
+      severity: item.severity,
+      scope: item.node.scope || [],
+      source: item.node.source,
+    })),
+  };
+}
+
+async function runPilotRetrospective(scopeLabel = 'shared-context-layer'): Promise<{
+  ok: boolean;
+  generated_at: string;
+  content: string;
+}> {
+  const [metrics, trends, signals, digest] = await Promise.all([
+    runPilotMetrics(),
+    runPilotTrends(),
+    runPilotSignals(),
+    runPilotOperatorDigest(),
+  ]);
+
+  const date = new Date().toISOString().slice(0, 10);
+  const topReview = digest.review_candidates.slice(0, 5).map(item =>
+    `- ${item.cid}: ${item.summary} (${item.recommended_action}, ${item.severity})`
+  ).join('\n') || '- none';
+
+  const content = [
+    `Pilot retrospective for ${scopeLabel}`,
+    '',
+    `Date: ${date}`,
+    '',
+    'Overall status:',
+    `- Status: ${digest.team_status.status}`,
+    `- Latest weekly cadence: ${digest.team_status.cadence ? `${digest.team_status.cadence.age_days}d old (${digest.team_status.cadence.freshness})` : 'missing'}`,
+    `- Review queue pressure: ${digest.team_status.pressure.review_queue}`,
+    `- Stale-prone active: ${digest.team_status.pressure.stale_prone_active}`,
+    `- Test noise active: ${digest.team_status.pressure.likely_test_active}`,
+    '',
+    'Pilot activity:',
+    `- Evidence last 14d: ${metrics.evidence_last_14d}`,
+    `- Weekly reports last 14d: ${metrics.weekly_reports_last_14d}`,
+    `- Observations last 14d: ${metrics.observations_last_14d}`,
+    `- Active authors 14d: ${trends.activity.active_authors_last_14d}`,
+    `- Active scopes 14d: ${trends.activity.active_scopes_last_14d}`,
+    '',
+    'Signal counts (last 14d):',
+    `- Helped: ${signals.last_14d.helped || 0}`,
+    `- Hurt: ${signals.last_14d.hurt || 0}`,
+    `- False positives: ${signals.last_14d.false_positive || 0}`,
+    `- Missing context: ${signals.last_14d.missing_context || 0}`,
+    `- Cleanup decisions: ${signals.last_14d.cleanup || 0}`,
+    `- Promotion decisions: ${signals.last_14d.promotion || 0}`,
+    '',
+    'Why this status:',
+    ...digest.team_status.rationale.map(line => `- ${line}`),
+    '',
+    'Recommended next steps:',
+    ...digest.team_status.recommended_next_steps.map(line => `- ${line}`),
+    '',
+    'Top unresolved review items:',
+    topReview,
+  ].join('\n');
+
+  return {
+    ok: true,
+    generated_at: new Date().toISOString(),
+    content,
+  };
+}
+
 type PilotChecklistItem = {
   id: string;
   label: string;
@@ -426,6 +854,8 @@ function createMcpServer(): McpServer {
         .describe('Abstraction level (auto-detected from kind if not set)'),
       scope: z.array(z.string()).optional()
         .describe('Module/feature tags, e.g. ["auth", "oauth"]. Tags are auto-normalized.'),
+      namespace: z.string().optional()
+        .describe('Namespace boundary, e.g. team:shared-context-layer or org:demo'),
       relates_to: z.array(z.string()).optional()
         .describe('CIDs of related context nodes'),
       supersedes: z.string().optional()
@@ -443,6 +873,7 @@ function createMcpServer(): McpServer {
           content: params.content,
           kind: params.kind as Kind,
           tier: params.tier as Tier | undefined,
+          namespace: params.namespace,
           scope: params.scope,
           relates_to: params.relates_to,
           supersedes: params.supersedes,
@@ -493,6 +924,10 @@ function createMcpServer(): McpServer {
         .describe('Which tiers to search (default: all non-stale)'),
       trust_min: z.enum(['authoritative', 'consensus', 'individual', 'tentative']).optional()
         .describe('Minimum trust level to include'),
+      namespace: z.string().optional()
+        .describe('Filter to a namespace boundary'),
+      access_max: z.enum(['public', 'internal', 'confidential', 'restricted']).optional()
+        .describe('Highest access level the caller is allowed to see'),
       scope: z.array(z.string()).optional()
         .describe('Filter to specific modules/features (auto-expanded with aliases)'),
       since: z.string().optional()
@@ -514,6 +949,8 @@ function createMcpServer(): McpServer {
           query: params.query,
           tiers: params.tiers as Tier[] | undefined,
           trust_min: params.trust_min as Trust | undefined,
+          namespace: params.namespace,
+          access_max: params.access_max as AccessLevel | undefined,
           scope: params.scope,
           since: params.since,
           limit: params.limit,
@@ -735,12 +1172,16 @@ ${r.content}${why}`;
     'context_status',
     'See what other agents are currently working on and what decisions were made recently. Useful at the start of a work session to understand team state.',
     {
+      namespace: z.string().optional()
+        .describe('Filter to a namespace boundary'),
+      access_max: z.enum(['public', 'internal', 'confidential', 'restricted']).optional()
+        .describe('Highest access level the caller is allowed to see'),
       scope: z.array(z.string()).optional()
         .describe('Filter to specific modules/features (auto-expanded with aliases)'),
     },
     async (params) => {
       try {
-        const status = await getStatus({ scope: params.scope });
+        const status = await getStatus({ namespace: params.namespace, access_max: params.access_max as AccessLevel | undefined, scope: params.scope });
 
         let text = '## Active Work (L2)\n\n';
         if (status.active_work.length === 0) {
@@ -780,6 +1221,10 @@ ${r.content}${why}`;
     'context_init',
     'Initialize a new agent session with relevant shared context. Call this at the start of every session to load architecture, recent decisions, active work, and unresolved conflicts.',
     {
+      namespace: z.string().optional()
+        .describe('Filter to a namespace boundary'),
+      access_max: z.enum(['public', 'internal', 'confidential', 'restricted']).optional()
+        .describe('Highest access level the caller is allowed to see'),
       scope: z.array(z.string()).optional()
         .describe('What the engineer plans to work on (auto-expanded with aliases)'),
       max_tokens: z.number().optional()
@@ -791,6 +1236,8 @@ ${r.content}${why}`;
       try {
         const session = await initSession({
           scope: params.scope,
+          namespace: params.namespace,
+          access_max: params.access_max as AccessLevel | undefined,
           max_tokens: params.max_tokens,
           agent: params.agent || 'unknown',
           session_id: `mcp-${Date.now()}`,
@@ -916,7 +1363,10 @@ async function main() {
           const payload = raw ? JSON.parse(raw) : {};
 
           if (req.url === '/api/record') {
-            const result = await recordContext(payload);
+            const result = await recordContext({
+              ...payload,
+              namespace: typeof payload.namespace === 'string' ? payload.namespace : undefined,
+            });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({
               ok: true,
@@ -925,13 +1375,20 @@ async function main() {
               warnings: result.warnings || [],
             }));
           } else if (req.url === '/api/query') {
-            const detailed = await queryContextDetailed(payload);
+            const detailed = await queryContextDetailed({
+              ...payload,
+              namespace: typeof payload.namespace === 'string' ? payload.namespace : undefined,
+            });
             const results = detailed.map(result => result.node);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: true, results, explain: detailed }));
           } else if (req.url === '/api/aliases') {
             // Add alias: { alias, canonical, source? }
             await addAlias(payload.alias, payload.canonical, payload.source || 'manual');
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true }));
+          } else if (req.url === '/api/namespaces') {
+            await addNamespace(payload.namespace, payload.description, payload.owner);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: true }));
           } else if (req.url === '/api/admin/stale') {
@@ -1026,6 +1483,8 @@ async function main() {
             const week = typeof payload.week === 'string' && payload.week.trim() ? payload.week.trim() : 'current-week';
             const scope = typeof payload.scope === 'string' && payload.scope.trim() ? payload.scope.trim() : 'shared-context-layer';
             const author = typeof payload.author === 'string' && payload.author.trim() ? payload.author.trim() : 'dashboard-operator';
+            const namespace = typeof payload.namespace === 'string' && payload.namespace.trim() ? payload.namespace.trim() : 'default';
+            const access = typeof payload.access === 'string' ? payload.access as AccessLevel : undefined;
             const observations = Array.isArray(payload.observations)
               ? payload.observations.filter((item: unknown) => typeof item === 'string').map((item: string) => item.trim()).filter(Boolean)
               : [];
@@ -1041,6 +1500,8 @@ async function main() {
               author,
               kind: 'insight',
               source: 'manual',
+              namespace,
+              access,
               scope: ['shared-context-layer', 'phase-3', 'pilot', 'weekly-report'],
               content,
             });
@@ -1054,6 +1515,34 @@ async function main() {
               conflicts: result.conflicts.length,
               warnings: result.warnings || [],
             }));
+          } else if (req.url === '/api/pilot-observation') {
+            const author = typeof payload.author === 'string' && payload.author.trim() ? payload.author.trim() : 'unknown';
+            const note = typeof payload.note === 'string' ? payload.note.trim() : '';
+            const category = typeof payload.category === 'string' && payload.category.trim() ? payload.category.trim().toLowerCase() : 'general';
+            const namespace = typeof payload.namespace === 'string' && payload.namespace.trim() ? payload.namespace.trim() : 'default';
+            const access = typeof payload.access === 'string' ? payload.access as AccessLevel : undefined;
+            const scope = Array.isArray(payload.scope)
+              ? payload.scope.filter((item: unknown) => typeof item === 'string').map((item: string) => item.trim()).filter(Boolean)
+              : [];
+
+            if (!note) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'note is required' }));
+              return;
+            }
+
+            const result = await recordContext({
+              author,
+              kind: 'insight',
+              source: 'manual',
+              namespace,
+              access,
+              scope: Array.from(new Set(['pilot', 'observations', category, ...scope])),
+              content: `Pilot observation (${category}): ${note}`,
+            });
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, cid: result.cid, category, warnings: result.warnings || [] }));
           } else if (req.url === '/api/pilot-weekly-report/render') {
             const week = typeof payload.week === 'string' && payload.week.trim() ? payload.week.trim() : 'current-week';
             const scope = typeof payload.scope === 'string' && payload.scope.trim() ? payload.scope.trim() : 'shared-context-layer';
@@ -1088,8 +1577,10 @@ async function main() {
           const url = new URL(req.url, `http://${req.headers.host}`);
 
           if (url.pathname === '/api/status') {
+            const namespace = url.searchParams.get('namespace') || undefined;
+            const access_max = (url.searchParams.get('access_max') || undefined) as AccessLevel | undefined;
             const scope = url.searchParams.get('scope')?.split(',').filter(Boolean);
-            const status = await getStatus({ scope });
+            const status = await getStatus({ namespace, access_max, scope });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: true, ...status }));
           } else if (url.pathname === '/api/conflicts') {
@@ -1099,11 +1590,22 @@ async function main() {
             res.end(JSON.stringify({ ok: true, ...result }));
           } else if (url.pathname === '/api/log') {
             const limit = parseInt(url.searchParams.get('limit') || '20', 10);
+            const namespace = url.searchParams.get('namespace') || undefined;
+            const access_max = (url.searchParams.get('access_max') || undefined) as AccessLevel | undefined;
             const scope = url.searchParams.get('scope')?.split(',').filter(Boolean);
             const kind = url.searchParams.get('kind') as Kind | undefined;
-            const entries = await getRecentEntries({ limit, scope, kind: kind || undefined });
+            const entries = await getRecentEntries({ limit, namespace, access_max, scope, kind: kind || undefined });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: true, entries }));
+          } else if (url.pathname === '/api/namespaces') {
+            const namespaces = await listNamespaces();
+            const registry = await listNamespaceRegistry();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, namespaces, registry }));
+          } else if (url.pathname === '/api/governance-summary') {
+            const report = await runGovernanceSummary();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(report));
           } else if (url.pathname === '/api/aliases') {
             const aliases = await listAliases();
             res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1143,6 +1645,35 @@ async function main() {
             const metrics = await runPilotMetrics();
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify(metrics));
+          } else if (url.pathname === '/api/pilot-trends') {
+            const trends = await runPilotTrends();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(trends));
+          } else if (url.pathname === '/api/team-pilot-summary') {
+            const report = await runTeamPilotSummary();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(report));
+          } else if (url.pathname === '/api/pilot-hotspots') {
+            const report = await runPilotHotspots();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(report));
+          } else if (url.pathname === '/api/pilot-cleanup-candidates') {
+            const report = await runPilotCleanupCandidates();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(report));
+          } else if (url.pathname === '/api/pilot-operator-digest') {
+            const report = await runPilotOperatorDigest();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(report));
+          } else if (url.pathname === '/api/pilot-signals') {
+            const report = await runPilotSignals();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(report));
+          } else if (url.pathname === '/api/pilot-retrospective') {
+            const scope = url.searchParams.get('scope') || 'shared-context-layer';
+            const report = await runPilotRetrospective(scope);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(report));
           } else if (url.pathname === '/api/pilot-weekly-report') {
             const week = url.searchParams.get('week') || 'current-week';
             const scope = url.searchParams.get('scope') || 'shared-context-layer';
@@ -1189,6 +1720,16 @@ async function main() {
             await removeAlias(alias);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: true }));
+          } else if (url.pathname === '/api/namespaces') {
+            const namespace = url.searchParams.get('namespace');
+            if (!namespace) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'namespace parameter required' }));
+              return;
+            }
+            const removed = await removeNamespace(namespace);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, removed }));
           } else {
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Unknown API endpoint' }));

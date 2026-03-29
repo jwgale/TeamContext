@@ -120,6 +120,7 @@ npm run build
 node dist/cli.js doctor
 node dist/cli.js hygiene
 node dist/cli.js review-queue --limit 10
+node dist/cli.js pilot-trends
 ```
 
 Minimum service checks:
@@ -176,6 +177,29 @@ Example:
 ```bash
 node dist/cli.js query "auth retry handling" --scope auth --mode durable --limit 5 --explain
 ```
+
+### 7.1.1 Weekly operator trend check
+
+At least once per week, the operator should run:
+
+```bash
+node dist/cli.js pilot-report
+node dist/cli.js pilot-metrics
+node dist/cli.js pilot-trends
+node dist/cli.js team-pilot-summary
+node dist/cli.js pilot-hotspots
+node dist/cli.js pilot-cleanup-candidates
+node dist/cli.js pilot-operator-digest
+node dist/cli.js pilot-signals
+node dist/cli.js pilot-retrospective --scope shared-context-layer
+```
+
+The point is not to admire the numbers. The point is to answer:
+
+- is evidence creation still happening
+- is weekly cadence staying current
+- is backlog pressure shrinking or accumulating
+- are more participants and scopes becoming active over time
 
 ### 7.2 During Work
 

@@ -878,12 +878,77 @@
   <div class="card full-width">
     <div class="card-header">
       <div class="card-title">
+        <span class="indicator" style="background: var(--accent-pink)"></span>
+        Governance Summary
+      </div>
+      <span class="card-count" id="governance-count">0</span>
+    </div>
+    <div class="card-body" id="governance-body" aria-label="Governance summary">
+      <div class="empty-state">Loading&hellip;</div>
+    </div>
+  </div>
+
+  <div class="card full-width">
+    <div class="card-header">
+      <div class="card-title">
         <span class="indicator" style="background: var(--accent-cyan)"></span>
         Pilot Metrics
       </div>
       <span class="card-count" id="pilot-metrics-count">0</span>
     </div>
     <div class="card-body" id="pilot-metrics-body" aria-label="Pilot metrics summary">
+      <div class="empty-state">Loading&hellip;</div>
+    </div>
+  </div>
+
+  <div class="card full-width">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-green)"></span>
+        Pilot Trends
+      </div>
+      <span class="card-count" id="pilot-trends-count">0</span>
+    </div>
+    <div class="card-body" id="pilot-trends-body" aria-label="Pilot trend summary">
+      <div class="empty-state">Loading&hellip;</div>
+    </div>
+  </div>
+
+  <div class="card full-width">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-orange)"></span>
+        Team Pilot Summary
+      </div>
+      <span class="card-count" id="team-pilot-count">status</span>
+    </div>
+    <div class="card-body" id="team-pilot-body" aria-label="Team pilot summary">
+      <div class="empty-state">Loading&hellip;</div>
+    </div>
+  </div>
+
+  <div class="card full-width">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-red)"></span>
+        Pilot Hotspots
+      </div>
+      <span class="card-count" id="pilot-hotspots-count">0</span>
+    </div>
+    <div class="card-body" id="pilot-hotspots-body" aria-label="Pilot hotspot summary">
+      <div class="empty-state">Loading&hellip;</div>
+    </div>
+  </div>
+
+  <div class="card full-width">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-yellow)"></span>
+        Cleanup Candidates
+      </div>
+      <span class="card-count" id="cleanup-candidates-count">0</span>
+    </div>
+    <div class="card-body" id="cleanup-candidates-body" aria-label="Cleanup candidate summary">
       <div class="empty-state">Loading&hellip;</div>
     </div>
   </div>
@@ -1410,6 +1475,143 @@ function renderPilotMetrics(data) {
   `;
 }
 
+function renderPilotTrends(data) {
+  const el = document.getElementById('pilot-trends-body');
+  const latestWeekly = data?.latest_weekly_report
+    ? `${data.latest_weekly_report.age_days}d old (${data.latest_weekly_report.freshness})`
+    : 'none recorded';
+  const rows = [
+    ['Evidence last 7d', String(data?.windows?.last_7d?.evidence ?? 0)],
+    ['Evidence previous 7d', String(data?.windows?.previous_7d?.evidence ?? 0)],
+    ['Evidence delta', String(data?.deltas?.evidence_7d_vs_prev_7d ?? 0)],
+    ['Weekly reports last 7d', String(data?.windows?.last_7d?.weekly_reports ?? 0)],
+    ['Weekly delta', String(data?.deltas?.weekly_reports_7d_vs_prev_7d ?? 0)],
+    ['Observations last 7d', String(data?.windows?.last_7d?.observations ?? 0)],
+    ['Observation delta', String(data?.deltas?.observations_7d_vs_prev_7d ?? 0)],
+    ['Active authors 14d', String(data?.activity?.active_authors_last_14d ?? 0)],
+    ['Active scopes 14d', String(data?.activity?.active_scopes_last_14d ?? 0)],
+    ['Review queue pressure', String(data?.pressure?.review_queue ?? 0)],
+    ['Stale-prone active', String(data?.pressure?.stale_prone_active ?? 0)],
+    ['Test noise active', String(data?.pressure?.likely_test_active ?? 0)],
+    ['Promotable active', String(data?.pressure?.promotable_active ?? 0)],
+    ['Latest weekly', latestWeekly],
+  ];
+
+  document.getElementById('pilot-trends-count').textContent = String(rows.length);
+  el.innerHTML = `
+    <table class="signals-table" role="table">
+      <thead>
+        <tr>
+          <th>Trend</th>
+          <th class="num">Value</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rows.map(([label, value]) => `
+          <tr>
+            <td>${escapeHtml(label)}</td>
+            <td class="num">${escapeHtml(value)}</td>
+          </tr>
+        `).join('')}
+      </tbody>
+    </table>
+  `;
+}
+
+function renderTeamPilotSummary(data) {
+  const el = document.getElementById('team-pilot-body');
+  document.getElementById('team-pilot-count').textContent = String(data?.status || 'unknown');
+  const rationale = (data?.rationale || []).map(line => `<li>${escapeHtml(line)}</li>`).join('');
+  const nextSteps = (data?.recommended_next_steps || []).map(line => `<li>${escapeHtml(line)}</li>`).join('');
+  const latestWeekly = data?.cadence ? `${data.cadence.age_days}d old (${data.cadence.freshness})` : 'none recorded';
+
+  el.innerHTML = `
+    <div class="entry-card">
+      <div class="entry-title">${escapeHtml((data?.status || 'unknown').replace('_', ' '))}</div>
+      <div class="entry-meta">Latest weekly: ${escapeHtml(latestWeekly)} | Active authors: ${escapeHtml(String(data?.activity?.active_authors_last_14d ?? 0))} | Active scopes: ${escapeHtml(String(data?.activity?.active_scopes_last_14d ?? 0))}</div>
+      <div class="entry-meta">Review queue: ${escapeHtml(String(data?.pressure?.review_queue ?? 0))} | Stale-prone: ${escapeHtml(String(data?.pressure?.stale_prone_active ?? 0))} | Test noise: ${escapeHtml(String(data?.pressure?.likely_test_active ?? 0))}</div>
+      <div class="entry-meta">Evidence delta: ${escapeHtml(String(data?.trends?.evidence_7d_vs_prev_7d ?? 0))} | Weekly delta: ${escapeHtml(String(data?.trends?.weekly_reports_7d_vs_prev_7d ?? 0))} | Observation delta: ${escapeHtml(String(data?.trends?.observations_7d_vs_prev_7d ?? 0))}</div>
+      <div class="entry-meta"><strong>Why:</strong></div>
+      <ul>${rationale || '<li>No rationale provided.</li>'}</ul>
+      <div class="entry-meta"><strong>Next steps:</strong></div>
+      <ul>${nextSteps || '<li>No next steps provided.</li>'}</ul>
+    </div>
+  `;
+}
+
+function renderPilotHotspots(data) {
+  const el = document.getElementById('pilot-hotspots-body');
+  const sections = [
+    ['Stale-prone by scope', (data?.stale_prone_by_scope || []).map(item => `${item.scope}: ${item.count}`)],
+    ['Likely test by source', (data?.likely_test_by_source || []).map(item => `${item.source}: ${item.count}`)],
+    ['Active entries by author', (data?.active_entries_by_author || []).map(item => `${item.author}: ${item.count}`)],
+    ['Review queue by scope', (data?.review_queue_by_scope || []).map(item => `${item.scope}: ${item.count}`)],
+  ];
+  document.getElementById('pilot-hotspots-count').textContent = String(sections.length);
+
+  el.innerHTML = sections.map(([title, rows]) => `
+    <div class="entry-card">
+      <div class="entry-title">${escapeHtml(title)}</div>
+      ${rows.length > 0
+        ? `<ul>${rows.map(row => `<li>${escapeHtml(row)}</li>`).join('')}</ul>`
+        : '<div class="entry-meta">none</div>'}
+    </div>
+  `).join('');
+}
+
+function renderCleanupCandidates(data) {
+  const el = document.getElementById('cleanup-candidates-body');
+  const likely = data?.likely_test || [];
+  const stale = data?.stale_prone || [];
+  document.getElementById('cleanup-candidates-count').textContent = String(likely.length + stale.length);
+
+  const renderEntries = (title, items) => `
+    <div class="entry-card">
+      <div class="entry-title">${escapeHtml(title)}</div>
+      ${items.length > 0 ? items.map(item => `
+        <div class="action-item" role="listitem">
+          <div class="action-summary">${escapeHtml(item.summary)}</div>
+          <div class="action-meta">
+            <span>${escapeHtml(item.cid)}</span>
+            <span>${escapeHtml(item.source)}</span>
+            <span>${escapeHtml(item.author)}</span>
+          </div>
+          <div class="action-reason">${escapeHtml((item.scope || []).join(', ') || 'unscoped')}</div>
+        </div>
+      `).join('') : '<div class="entry-meta">none</div>'}
+    </div>
+  `;
+
+  el.innerHTML = [
+    renderEntries('Likely Test Candidates', likely),
+    renderEntries('Stale-Prone Candidates', stale),
+  ].join('');
+}
+
+function renderGovernanceSummary(data) {
+  const el = document.getElementById('governance-body');
+  const namespaceCount = (data?.namespaces || []).length;
+  const accessCount = (data?.access_levels || []).length;
+  const matrixCount = (data?.namespace_access_matrix || []).length;
+  document.getElementById('governance-count').textContent = String(namespaceCount);
+
+  const renderRows = (title, rows, empty) => `
+    <div class="entry-card">
+      <div class="entry-title">${escapeHtml(title)}</div>
+      ${rows.length > 0
+        ? `<ul>${rows.map(row => `<li>${escapeHtml(row)}</li>`).join('')}</ul>`
+        : `<div class="entry-meta">${escapeHtml(empty)}</div>`}
+    </div>
+  `;
+
+  el.innerHTML = [
+    renderRows('Namespaces', (data?.namespaces || []).map(item => `${item.namespace}: ${item.count}`), 'no namespaces recorded'),
+    renderRows('Access Levels', (data?.access_levels || []).map(item => `${item.access_level}: ${item.count}`), 'no access levels recorded'),
+    renderRows('Namespace / Access Matrix', (data?.namespace_access_matrix || []).slice(0, 12).map(item => `${item.namespace} / ${item.access_level}: ${item.count}`), 'no namespace/access combinations recorded'),
+    `<div class="entry-card"><div class="entry-title">Coverage</div><div class="entry-meta">Namespaces: ${escapeHtml(String(namespaceCount))} | Access levels: ${escapeHtml(String(accessCount))} | Matrix cells: ${escapeHtml(String(matrixCount))}</div></div>`,
+  ].join('');
+}
+
 function collectSnapshotInputs() {
   const observations = (document.getElementById('snapshot-observations').value || '')
     .split('\n')
@@ -1433,7 +1635,7 @@ function collectSnapshotInputs() {
 async function refresh() {
   try {
     const since = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
-    const [logData, conflictData, signalData, doctorData, hygieneData, reviewQueueData, checklistData, snapshotData, historyData, pilotSummaryData, pilotMetricsData] = await Promise.all([
+    const [logData, conflictData, signalData, doctorData, hygieneData, reviewQueueData, checklistData, snapshotData, historyData, pilotSummaryData, governanceData, pilotMetricsData, pilotTrendsData, teamPilotSummaryData, pilotHotspotsData, cleanupCandidatesData] = await Promise.all([
       fetchJson('/api/log?limit=15'),
       fetchJson('/api/conflicts'),
       fetchJson('/api/signals?limit=15'),
@@ -1444,7 +1646,12 @@ async function refresh() {
       fetchJson('/api/pilot-weekly-report?week=current-week&scope=shared-context-layer'),
       fetchJson('/api/pilot-history?limit=8'),
       fetchJson('/api/pilot-summary'),
+      fetchJson('/api/governance-summary'),
       fetchJson('/api/pilot-metrics'),
+      fetchJson('/api/pilot-trends'),
+      fetchJson('/api/team-pilot-summary'),
+      fetchJson('/api/pilot-hotspots'),
+      fetchJson('/api/pilot-cleanup-candidates'),
     ]);
 
     renderOverview(doctorData, hygieneData, reviewQueueData, logData.entries || [], pilotSummaryData);
@@ -1453,7 +1660,12 @@ async function refresh() {
     renderBacklogControls(hygieneData);
     renderWeeklySnapshot(snapshotData);
     renderPilotHistory(historyData);
+    renderGovernanceSummary(governanceData);
     renderPilotMetrics(pilotMetricsData);
+    renderPilotTrends(pilotTrendsData);
+    renderTeamPilotSummary(teamPilotSummaryData);
+    renderPilotHotspots(pilotHotspotsData);
+    renderCleanupCandidates(cleanupCandidatesData);
     renderTimeline(logData.entries || []);
     renderConflicts(conflictData.conflicts || []);
     renderSignals(signalData.signals || []);

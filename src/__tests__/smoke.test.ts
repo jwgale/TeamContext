@@ -61,6 +61,24 @@ test('server smoke endpoints are reachable', async () => {
     const pilotChecklistResPromise = fetch(`${BASE_URL}/api/pilot-checklist`);
     const pilotHistoryResPromise = fetch(`${BASE_URL}/api/pilot-history?limit=6`);
     const pilotMetricsResPromise = fetch(`${BASE_URL}/api/pilot-metrics`);
+    const pilotTrendsResPromise = fetch(`${BASE_URL}/api/pilot-trends`);
+    const teamPilotSummaryResPromise = fetch(`${BASE_URL}/api/team-pilot-summary`);
+    const pilotHotspotsResPromise = fetch(`${BASE_URL}/api/pilot-hotspots`);
+    const pilotCleanupCandidatesResPromise = fetch(`${BASE_URL}/api/pilot-cleanup-candidates`);
+    const pilotOperatorDigestResPromise = fetch(`${BASE_URL}/api/pilot-operator-digest`);
+    const pilotSignalsResPromise = fetch(`${BASE_URL}/api/pilot-signals`);
+    const pilotRetrospectiveResPromise = fetch(`${BASE_URL}/api/pilot-retrospective?scope=shared-context-layer`);
+    const namespacesResPromise = fetch(`${BASE_URL}/api/namespaces`);
+    const addNamespaceResPromise = fetch(`${BASE_URL}/api/namespaces`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        namespace: 'smoke-test',
+        description: 'Smoke test namespace',
+        owner: 'smoke-test',
+      }),
+    });
+    const governanceSummaryResPromise = fetch(`${BASE_URL}/api/governance-summary`);
     const pilotWeeklyReportResPromise = fetch(`${BASE_URL}/api/pilot-weekly-report?week=test-week&scope=shared-context-layer`);
     const pilotWeeklyRenderResPromise = fetch(`${BASE_URL}/api/pilot-weekly-report/render`, {
       method: 'POST',
@@ -83,6 +101,16 @@ test('server smoke endpoints are reachable', async () => {
         next_priorities: ['priority one', 'priority two'],
       }),
     });
+    const pilotObservationResPromise = fetch(`${BASE_URL}/api/pilot-observation`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        author: 'smoke-test',
+        category: 'helped',
+        note: 'SCL reduced repeated investigation during smoke verification.',
+        scope: ['shared-context-layer'],
+      }),
+    });
     const reviewActionResPromise = fetch(`${BASE_URL}/api/review-queue/action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -94,7 +122,7 @@ test('server smoke endpoints are reachable', async () => {
       body: JSON.stringify({}),
     });
 
-    const [healthRes, doctorRes, metricsRes, hygieneRes, queryRes, durableQueryRes, resummarizeRes, reviewQueueRes, pilotSummaryRes, pilotChecklistRes, pilotHistoryRes, pilotMetricsRes, pilotWeeklyReportRes, pilotWeeklyRenderRes, pilotWeeklyRecordRes, reviewActionRes, promoteAdminRes] = await Promise.all([
+    const [healthRes, doctorRes, metricsRes, hygieneRes, queryRes, durableQueryRes, resummarizeRes, reviewQueueRes, pilotSummaryRes, pilotChecklistRes, pilotHistoryRes, pilotMetricsRes, pilotTrendsRes, teamPilotSummaryRes, pilotHotspotsRes, pilotCleanupCandidatesRes, pilotOperatorDigestRes, pilotSignalsRes, pilotRetrospectiveRes, namespacesRes, addNamespaceRes, governanceSummaryRes, pilotWeeklyReportRes, pilotWeeklyRenderRes, pilotWeeklyRecordRes, pilotObservationRes, reviewActionRes, promoteAdminRes] = await Promise.all([
       fetch(`${BASE_URL}/health`),
       fetch(`${BASE_URL}/api/doctor`),
       fetch(`${BASE_URL}/api/metrics`),
@@ -107,9 +135,20 @@ test('server smoke endpoints are reachable', async () => {
       pilotChecklistResPromise,
       pilotHistoryResPromise,
       pilotMetricsResPromise,
+      pilotTrendsResPromise,
+      teamPilotSummaryResPromise,
+      pilotHotspotsResPromise,
+      pilotCleanupCandidatesResPromise,
+      pilotOperatorDigestResPromise,
+      pilotSignalsResPromise,
+      pilotRetrospectiveResPromise,
+      namespacesResPromise,
+      addNamespaceResPromise,
+      governanceSummaryResPromise,
       pilotWeeklyReportResPromise,
       pilotWeeklyRenderResPromise,
       pilotWeeklyRecordResPromise,
+      pilotObservationResPromise,
       reviewActionResPromise,
       promoteAdminResPromise,
     ]);
@@ -126,9 +165,20 @@ test('server smoke endpoints are reachable', async () => {
     assert.equal(pilotChecklistRes.status, 200);
     assert.equal(pilotHistoryRes.status, 200);
     assert.equal(pilotMetricsRes.status, 200);
+    assert.equal(pilotTrendsRes.status, 200);
+    assert.equal(teamPilotSummaryRes.status, 200);
+    assert.equal(pilotHotspotsRes.status, 200);
+    assert.equal(pilotCleanupCandidatesRes.status, 200);
+    assert.equal(pilotOperatorDigestRes.status, 200);
+    assert.equal(pilotSignalsRes.status, 200);
+    assert.equal(pilotRetrospectiveRes.status, 200);
+    assert.equal(namespacesRes.status, 200);
+    assert.equal(addNamespaceRes.status, 200);
+    assert.equal(governanceSummaryRes.status, 200);
     assert.equal(pilotWeeklyReportRes.status, 200);
     assert.equal(pilotWeeklyRenderRes.status, 200);
     assert.equal(pilotWeeklyRecordRes.status, 200);
+    assert.equal(pilotObservationRes.status, 200);
     assert.equal(reviewActionRes.status, 400);
     assert.equal(promoteAdminRes.status, 400);
 
@@ -180,6 +230,64 @@ test('server smoke endpoints are reachable', async () => {
       observations_last_14d: number;
       counters: Record<string, number>;
     };
+    const pilotTrends = await pilotTrendsRes.json() as {
+      ok: boolean;
+      windows: { last_7d: { evidence: number }; previous_7d: { evidence: number } };
+      deltas: { evidence_7d_vs_prev_7d: number };
+      activity: { active_authors_last_14d: number };
+      pressure: { review_queue: number };
+    };
+    const teamPilotSummary = await teamPilotSummaryRes.json() as {
+      ok: boolean;
+      status: string;
+      rationale: string[];
+      recommended_next_steps: string[];
+      activity: { active_authors_last_14d: number };
+      pressure: { review_queue: number };
+      trends: { evidence_7d_vs_prev_7d: number };
+    };
+    const pilotHotspots = await pilotHotspotsRes.json() as {
+      ok: boolean;
+      stale_prone_by_scope: Array<{ scope: string; count: number }>;
+      likely_test_by_source: Array<{ source: string; count: number }>;
+      active_entries_by_author: Array<{ author: string; count: number }>;
+      review_queue_by_scope: Array<{ scope: string; count: number }>;
+    };
+    const pilotCleanupCandidates = await pilotCleanupCandidatesRes.json() as {
+      ok: boolean;
+      likely_test: Array<{ cid: string; summary: string }>;
+      stale_prone: Array<{ cid: string; summary: string }>;
+    };
+    const pilotOperatorDigest = await pilotOperatorDigestRes.json() as {
+      ok: boolean;
+      generated_at: string;
+      team_status: { status: string };
+      hotspots: { stale_prone_by_scope: Array<{ scope: string; count: number }> };
+      cleanup_candidates: { likely_test: Array<{ cid: string; summary: string }> };
+      review_candidates: Array<{ cid: string; summary: string; recommended_action: string; severity: string }>;
+    };
+    const pilotSignals = await pilotSignalsRes.json() as {
+      ok: boolean;
+      last_14d: Record<string, number>;
+      recent_observations: Array<{ cid: string; summary: string }>;
+    };
+    const pilotRetrospective = await pilotRetrospectiveRes.json() as {
+      ok: boolean;
+      generated_at: string;
+      content: string;
+    };
+    const namespaces = await namespacesRes.json() as {
+      ok: boolean;
+      namespaces: Array<{ namespace: string; count: number }>;
+      registry: Array<{ namespace: string; description: string | null; owner: string | null }>;
+    };
+    const addNamespace = await addNamespaceRes.json() as { ok: boolean };
+    const governanceSummary = await governanceSummaryRes.json() as {
+      ok: boolean;
+      namespaces: Array<{ namespace: string; count: number }>;
+      access_levels: Array<{ access_level: string; count: number }>;
+      namespace_access_matrix: Array<{ namespace: string; access_level: string; count: number }>;
+    };
     const pilotWeeklyReport = await pilotWeeklyReportRes.json() as {
       ok: boolean;
       week: string;
@@ -201,6 +309,12 @@ test('server smoke endpoints are reachable', async () => {
       conflicts: number;
       warnings: string[];
     };
+    const pilotObservation = await pilotObservationRes.json() as {
+      ok: boolean;
+      cid: string;
+      category: string;
+      warnings: string[];
+    };
     const reviewAction = await reviewActionRes.json() as { error: string };
     const promoteAdmin = await promoteAdminRes.json() as { error: string };
 
@@ -218,6 +332,16 @@ test('server smoke endpoints are reachable', async () => {
     assert.equal(pilotChecklist.ok, true);
     assert.equal(pilotHistory.ok, true);
     assert.equal(pilotMetrics.ok, true);
+    assert.equal(pilotTrends.ok, true);
+    assert.equal(teamPilotSummary.ok, true);
+    assert.equal(pilotHotspots.ok, true);
+    assert.equal(pilotCleanupCandidates.ok, true);
+    assert.equal(pilotOperatorDigest.ok, true);
+    assert.equal(pilotSignals.ok, true);
+    assert.equal(pilotRetrospective.ok, true);
+    assert.equal(namespaces.ok, true);
+    assert.equal(addNamespace.ok, true);
+    assert.equal(governanceSummary.ok, true);
     assert.equal(pilotWeeklyReport.ok, true);
     assert.equal(pilotWeeklyRender.ok, true);
     assert.equal(pilotWeeklyRecord.ok, true);
@@ -237,6 +361,38 @@ test('server smoke endpoints are reachable', async () => {
     assert.ok(typeof pilotMetrics.weekly_reports_total === 'number');
     assert.ok(typeof pilotMetrics.observations_total === 'number');
     assert.ok(typeof pilotMetrics.counters.records_created === 'number');
+    assert.ok(typeof pilotTrends.windows.last_7d.evidence === 'number');
+    assert.ok(typeof pilotTrends.windows.previous_7d.evidence === 'number');
+    assert.ok(typeof pilotTrends.deltas.evidence_7d_vs_prev_7d === 'number');
+    assert.ok(typeof pilotTrends.activity.active_authors_last_14d === 'number');
+    assert.ok(typeof pilotTrends.pressure.review_queue === 'number');
+    assert.ok(['healthy', 'watch', 'at_risk'].includes(teamPilotSummary.status));
+    assert.ok(Array.isArray(teamPilotSummary.rationale));
+    assert.ok(Array.isArray(teamPilotSummary.recommended_next_steps));
+    assert.ok(typeof teamPilotSummary.activity.active_authors_last_14d === 'number');
+    assert.ok(typeof teamPilotSummary.pressure.review_queue === 'number');
+    assert.ok(typeof teamPilotSummary.trends.evidence_7d_vs_prev_7d === 'number');
+    assert.ok(Array.isArray(pilotHotspots.stale_prone_by_scope));
+    assert.ok(Array.isArray(pilotHotspots.likely_test_by_source));
+    assert.ok(Array.isArray(pilotHotspots.active_entries_by_author));
+    assert.ok(Array.isArray(pilotHotspots.review_queue_by_scope));
+    assert.ok(Array.isArray(pilotCleanupCandidates.likely_test));
+    assert.ok(Array.isArray(pilotCleanupCandidates.stale_prone));
+    assert.ok(typeof pilotOperatorDigest.generated_at === 'string');
+    assert.ok(['healthy', 'watch', 'at_risk'].includes(pilotOperatorDigest.team_status.status));
+    assert.ok(Array.isArray(pilotOperatorDigest.hotspots.stale_prone_by_scope));
+    assert.ok(Array.isArray(pilotOperatorDigest.cleanup_candidates.likely_test));
+    assert.ok(Array.isArray(pilotOperatorDigest.review_candidates));
+    assert.ok(typeof pilotSignals.last_14d.helped === 'number');
+    assert.ok(Array.isArray(pilotSignals.recent_observations));
+    assert.ok(typeof pilotRetrospective.generated_at === 'string');
+    assert.match(pilotRetrospective.content, /Pilot retrospective for shared-context-layer/);
+    assert.ok(Array.isArray(namespaces.namespaces));
+    assert.ok(Array.isArray(namespaces.registry));
+    assert.ok(Array.isArray(governanceSummary.namespaces));
+    assert.ok(Array.isArray(governanceSummary.access_levels));
+    assert.ok(Array.isArray(governanceSummary.namespace_access_matrix));
+    assert.ok(governanceSummary.namespaces.some(item => item.namespace === 'default'));
     assert.equal(pilotWeeklyReport.week, 'test-week');
     assert.equal(pilotWeeklyReport.scope, 'shared-context-layer');
     assert.match(pilotWeeklyReport.content, /Pilot weekly report for test-week/);
@@ -252,6 +408,9 @@ test('server smoke endpoints are reachable', async () => {
     assert.ok(typeof pilotWeeklyRecord.cid === 'string' && pilotWeeklyRecord.cid.length > 0);
     assert.equal(typeof pilotWeeklyRecord.conflicts, 'number');
     assert.ok(Array.isArray(pilotWeeklyRecord.warnings));
+    assert.equal(pilotObservation.ok, true);
+    assert.equal(pilotObservation.category, 'helped');
+    assert.ok(typeof pilotObservation.cid === 'string' && pilotObservation.cid.length > 0);
     assert.ok(typeof pilotSummary.review_queue_backlog === 'number');
     assert.ok(Array.isArray(pilotSummary.promotable_queue.items));
     if (pilotSummary.latest_weekly_report) {
@@ -277,6 +436,23 @@ test('server smoke endpoints are reachable', async () => {
     }
     assert.match(reviewAction.error, /target is required/);
     assert.match(promoteAdmin.error, /cids array is required/);
+
+    const namespacesAfterAddRes = await fetch(`${BASE_URL}/api/namespaces`);
+    assert.equal(namespacesAfterAddRes.status, 200);
+    const namespacesAfterAdd = await namespacesAfterAddRes.json() as {
+      ok: boolean;
+      registry: Array<{ namespace: string }>;
+    };
+    assert.equal(namespacesAfterAdd.ok, true);
+    assert.ok(namespacesAfterAdd.registry.some(item => item.namespace === 'smoke-test'));
+
+    const deleteNamespaceRes = await fetch(`${BASE_URL}/api/namespaces?namespace=smoke-test`, {
+      method: 'DELETE',
+    });
+    assert.equal(deleteNamespaceRes.status, 200);
+    const deleteNamespace = await deleteNamespaceRes.json() as { ok: boolean; removed: boolean };
+    assert.equal(deleteNamespace.ok, true);
+    assert.equal(deleteNamespace.removed, true);
   } finally {
     child.kill('SIGINT');
     await new Promise(resolve => child.once('exit', resolve));
