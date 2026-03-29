@@ -312,6 +312,31 @@
       color: var(--text-secondary);
     }
 
+    .control-list {
+      padding: 14px 18px 18px;
+      display: grid;
+      gap: 10px;
+    }
+
+    .control-item {
+      background: var(--bg-primary);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+    }
+
+    .control-title {
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+
+    .control-detail {
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin-bottom: 10px;
+    }
+
     .card-header {
       display: flex;
       align-items: center;
@@ -755,6 +780,19 @@
     </div>
   </div>
 
+  <div class="card">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-red)"></span>
+        Backlog Controls
+      </div>
+      <span class="card-count" id="controls-count">0</span>
+    </div>
+    <div class="control-list" id="controls-body" role="list" aria-label="Pilot backlog controls">
+      <div class="empty-state">Loading&hellip;</div>
+    </div>
+  </div>
+
   <!-- Voting Signals -->
   <div class="card full-width">
     <div class="card-header">
@@ -1154,6 +1192,70 @@ function renderChecklist(data) {
   `).join('');
 }
 
+function renderBacklogControls(hygiene) {
+  const el = document.getElementById('controls-body');
+  const likelyTest = hygiene?.likely_test_cids_active || [];
+  const staleProne = hygiene?.stale_prone_cids_active || [];
+  const actions = [
+    {
+      id: 'test-noise',
+      title: 'Clear active test/demo noise',
+      detail: `${likelyTest.length} likely test/demo entry(s) still active.`,
+      cids: likelyTest,
+      reason: 'dashboard cleanup of likely test/demo context',
+      button: 'Mark Test Noise Stale',
+      cls: 'stale',
+    },
+    {
+      id: 'stale-prone',
+      title: 'Trim stale-prone trace backlog',
+      detail: `${staleProne.length} stale-prone trace entry(s) still active.`,
+      cids: staleProne,
+      reason: 'dashboard cleanup of stale-prone context',
+      button: 'Mark Trace Backlog Stale',
+      cls: 'stale',
+    },
+  ];
+
+  document.getElementById('controls-count').textContent = String(actions.filter(action => action.cids.length > 0).length);
+
+  el.innerHTML = actions.map(action => `
+    <div class="control-item" role="listitem">
+      <div class="control-title">${escapeHtml(action.title)}</div>
+      <div class="control-detail">${escapeHtml(action.detail)}</div>
+      <div class="action-controls">
+        <button
+          class="action-btn ${escapeHtml(action.cls)}"
+          data-bulk-stale="${escapeHtml(action.id)}"
+          ${action.cids.length === 0 ? 'disabled' : ''}
+        >${escapeHtml(action.button)}</button>
+      </div>
+    </div>
+  `).join('');
+
+  el.querySelectorAll('button[data-bulk-stale]').forEach(button => {
+    button.addEventListener('click', async event => {
+      const target = event.currentTarget;
+      const actionId = target.getAttribute('data-bulk-stale');
+      const selected = actions.find(action => action.id === actionId);
+      if (!selected || selected.cids.length === 0) return;
+      if (!window.confirm(`Mark ${selected.cids.length} entries stale for "${selected.title}"?`)) return;
+      target.disabled = true;
+      try {
+        await postJson('/api/admin/stale', {
+          cids: selected.cids,
+          author: 'dashboard-operator',
+          reason: selected.reason,
+        });
+        await refresh();
+      } catch (err) {
+        alert(`Bulk action failed: ${err.message}`);
+        target.disabled = false;
+      }
+    });
+  });
+}
+
 function renderWeeklySnapshot(data) {
   const preview = document.getElementById('snapshot-preview');
   const meta = document.getElementById('snapshot-meta');
@@ -1183,6 +1285,7 @@ async function refresh() {
     renderOverview(doctorData, hygieneData, reviewQueueData, logData.entries || []);
     renderPilotActions(reviewQueueData);
     renderChecklist(checklistData);
+    renderBacklogControls(hygieneData);
     renderWeeklySnapshot(snapshotData);
     renderTimeline(logData.entries || []);
     renderConflicts(conflictData.conflicts || []);
