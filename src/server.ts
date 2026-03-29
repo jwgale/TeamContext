@@ -21,6 +21,7 @@ import {
   getRecentEntries,
   getVotingSignals,
   getReviewQueue,
+  classifyCurationPolicy,
   resummarizeEntries,
   loadAliases,
   addAlias,
@@ -114,15 +115,24 @@ async function runHygieneReport(): Promise<{
   observation_entries: number;
   likely_test_cids_active: string[];
   likely_test_cids_stale: string[];
+  stale_prone_entries_active: number;
+  stale_prone_cids_active: string[];
+  promotable_entries_active: number;
+  promotable_cids_active: string[];
 }> {
   const entries = await getRecentEntries({ limit: 500, include_stale: true });
+  const activeEntries = entries.filter(entry => entry.trust !== 'stale');
   const testLikePattern = /(^test[-_:])|\b(test data|demo|sample|dummy|placeholder|fixture)\b/i;
   const likelyTestEntries = entries.filter(entry =>
-    testLikePattern.test(entry.summary || '') ||
-    testLikePattern.test(entry.content || '')
+    classifyCurationPolicy(entry).policy !== 'durable' && (
+      testLikePattern.test(entry.summary || '') ||
+      testLikePattern.test(entry.content || '')
+    )
   );
   const likelyTestActive = likelyTestEntries.filter(entry => entry.trust !== 'stale');
   const likelyTestStale = likelyTestEntries.filter(entry => entry.trust === 'stale');
+  const staleProneActive = activeEntries.filter(entry => classifyCurationPolicy(entry).policy === 'stale_prone');
+  const promotableActive = activeEntries.filter(entry => classifyCurationPolicy(entry).policy === 'promotable');
 
   return {
     ok: true,
@@ -135,6 +145,10 @@ async function runHygieneReport(): Promise<{
     observation_entries: entries.filter(entry => entry.scope.includes('observations')).length,
     likely_test_cids_active: likelyTestActive.slice(0, 20).map(entry => entry.cid),
     likely_test_cids_stale: likelyTestStale.slice(0, 20).map(entry => entry.cid),
+    stale_prone_entries_active: staleProneActive.length,
+    stale_prone_cids_active: staleProneActive.slice(0, 20).map(entry => entry.cid),
+    promotable_entries_active: promotableActive.length,
+    promotable_cids_active: promotableActive.slice(0, 20).map(entry => entry.cid),
   };
 }
 
@@ -265,7 +279,7 @@ function createMcpServer(): McpServer {
         const formatted = detailed.map((result, i) => {
           const r = result.node;
           const why = params.explain
-            ? `\n**Why:** ${result.ranking_mode} rank | score ${result.score.toFixed(3)} | semantic ${result.semantic_score?.toFixed(3) ?? 'n/a'} | lexical ${result.lexical_score} | quality ${result.quality_score.toFixed(3)}${result.matched_scope.length > 0 ? ` | matched scope: ${result.matched_scope.join(', ')}` : ''}${result.quality_reasons.length > 0 ? ` | boosts: ${result.quality_reasons.join(', ')}` : ''}\n**Trust:** ${result.trust_rationale}\n**Source:** ${result.source_rationale}`
+            ? `\n**Why:** ${result.ranking_mode} rank | score ${result.score.toFixed(3)} | semantic ${result.semantic_score?.toFixed(3) ?? 'n/a'} | lexical ${result.lexical_score} | quality ${result.quality_score.toFixed(3)}${result.matched_scope.length > 0 ? ` | matched scope: ${result.matched_scope.join(', ')}` : ''}${result.quality_reasons.length > 0 ? ` | boosts: ${result.quality_reasons.join(', ')}` : ''}\n**Trust:** ${result.trust_rationale}\n**Source:** ${result.source_rationale}\n**Policy:** ${result.curation_policy} | ${result.policy_rationale}`
             : '';
 
           return `### ${i + 1}. [${r.tier}/${r.trust}] ${r.summary}
@@ -689,6 +703,31 @@ async function main() {
               updated: results.filter((r: { success: boolean }) => r.success).length,
               results,
             }));
+          } else if (req.url === '/api/admin/promote') {
+            const cids = Array.isArray(payload.cids) ? payload.cids.filter((cid: unknown) => typeof cid === 'string') : [];
+            const author = typeof payload.author === 'string' && payload.author.trim() ? payload.author : 'unknown';
+            const reason = typeof payload.reason === 'string' ? payload.reason : 'bulk promote';
+
+            if (cids.length === 0) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'cids array is required' }));
+              return;
+            }
+
+            const results = [];
+            for (const cid of cids) {
+              results.push({
+                cid,
+                ...(await updateContext({ target: cid, action: 'promote', reason, author })),
+              });
+            }
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              updated: results.filter((r: { success: boolean }) => r.success).length,
+              results,
+            }));
           } else if (req.url === '/api/admin/resummarize') {
             const source = typeof payload.source === 'string' ? payload.source as Source : undefined;
             const limit = typeof payload.limit === 'number' ? payload.limit : undefined;
@@ -782,7 +821,9 @@ async function main() {
             const scope = url.searchParams.get('scope')?.split(',').filter(Boolean);
             const sources = url.searchParams.get('sources')?.split(',').filter(Boolean) as Source[] | undefined;
             const exclude_sources = url.searchParams.get('exclude_sources')?.split(',').filter(Boolean) as Source[] | undefined;
-            const report = await getReviewQueue({ limit, include_stale, scope, sources, exclude_sources });
+            const policies = url.searchParams.get('policies')?.split(',').filter(Boolean) as Array<'durable' | 'promotable' | 'review_only' | 'stale_prone'> | undefined;
+            const actions = url.searchParams.get('actions')?.split(',').filter(Boolean) as Array<'review' | 'promote' | 'stale'> | undefined;
+            const report = await getReviewQueue({ limit, include_stale, scope, sources, exclude_sources, policies, actions });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify(report));
           } else {

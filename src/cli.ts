@@ -104,6 +104,9 @@ function formatQueryExplanation(result: any): string {
   if (result.source_rationale) {
     out += `     ${c.dim}source: ${result.source_rationale}${c.reset}\n`;
   }
+  if (result.curation_policy) {
+    out += `     ${c.dim}policy: ${result.curation_policy}${result.policy_rationale ? ` | ${result.policy_rationale}` : ''}${c.reset}\n`;
+  }
   return out;
 }
 
@@ -378,6 +381,8 @@ async function cmdHygiene() {
   console.log(`  Likely test total:    ${report.likely_test_entries_total}`);
   console.log(`  Likely test active:   ${report.likely_test_entries_active}`);
   console.log(`  Likely test stale:    ${report.likely_test_entries_stale}`);
+  console.log(`  Stale-prone active:   ${report.stale_prone_entries_active}`);
+  console.log(`  Promotable active:    ${report.promotable_entries_active}`);
 
   if (report.likely_test_cids_active && report.likely_test_cids_active.length > 0) {
     console.log(`\n${c.bold}Likely Test CIDs (Active)${c.reset}`);
@@ -389,6 +394,20 @@ async function cmdHygiene() {
   if (report.likely_test_cids_stale && report.likely_test_cids_stale.length > 0) {
     console.log(`\n${c.bold}Likely Test CIDs (Already Stale)${c.reset}`);
     for (const cid of report.likely_test_cids_stale) {
+      console.log(`  ${cid}`);
+    }
+  }
+
+  if (report.stale_prone_cids_active && report.stale_prone_cids_active.length > 0) {
+    console.log(`\n${c.bold}Stale-Prone CIDs (Active)${c.reset}`);
+    for (const cid of report.stale_prone_cids_active) {
+      console.log(`  ${cid}`);
+    }
+  }
+
+  if (report.promotable_cids_active && report.promotable_cids_active.length > 0) {
+    console.log(`\n${c.bold}Promotable CIDs (Active)${c.reset}`);
+    for (const cid of report.promotable_cids_active) {
       console.log(`  ${cid}`);
     }
   }
@@ -425,6 +444,87 @@ async function cmdCleanupTestData(args: string[]) {
   });
 
   console.log(`\n${c.green}Marked stale:${c.reset} ${result.updated}`);
+}
+
+async function cmdCleanupStaleProne(args: string[]) {
+  const apply = args.includes('--apply');
+  const authorFlag = args.find(arg => arg.startsWith('--author='));
+  const author = authorFlag ? authorFlag.split('=')[1] : (process.env.SCL_AUTHOR || process.env.USER || 'unknown');
+
+  const report = await get('/api/hygiene');
+  const cids: string[] = report.stale_prone_cids_active || [];
+
+  if (cids.length === 0) {
+    console.log(`\n${c.green}No stale-prone active entries found.${c.reset}`);
+    return;
+  }
+
+  console.log(`\n${c.bold}Stale-Prone Cleanup Preview${c.reset}\n`);
+  console.log(`  Stale-prone active entries: ${c.yellow}${cids.length}${c.reset}`);
+  for (const cid of cids) {
+    console.log(`  ${cid}`);
+  }
+
+  if (!apply) {
+    console.log(`\n${c.dim}Dry run only. Re-run with --apply to mark these entries stale.${c.reset}`);
+    return;
+  }
+
+  const result = await post('/api/admin/stale', {
+    cids,
+    author,
+    reason: 'bulk cleanup of stale-prone context',
+  });
+
+  console.log(`\n${c.green}Marked stale:${c.reset} ${result.updated}`);
+}
+
+async function cmdPromoteCandidates(args: string[]) {
+  const apply = args.includes('--apply');
+  const authorFlag = args.find(arg => arg.startsWith('--author='));
+  const author = authorFlag ? authorFlag.split('=')[1] : (process.env.SCL_AUTHOR || process.env.USER || 'unknown');
+  let scope: string | undefined;
+  let limit = 25;
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--scope' && args[i + 1]) scope = args[++i];
+    else if (args[i] === '--limit' && args[i + 1]) limit = parseInt(args[++i], 10);
+  }
+
+  const params = new URLSearchParams();
+  params.set('limit', String(limit));
+  params.set('policies', 'promotable');
+  params.set('actions', 'promote');
+  if (scope) params.set('scope', scope);
+
+  const report = await get(`/api/review-queue?${params}`);
+  const items = report.items || [];
+  const cids = items.map((item: any) => item.node.cid);
+
+  if (cids.length === 0) {
+    console.log(`\n${c.green}No promotable candidates found.${c.reset}`);
+    return;
+  }
+
+  console.log(`\n${c.bold}Promotable Candidates${c.reset}\n`);
+  console.log(`  Candidates: ${c.yellow}${cids.length}${c.reset}`);
+  for (const item of items) {
+    console.log(`  ${item.node.cid}  ${item.node.summary}`);
+    console.log(`    ${c.dim}${item.policy_rationale}${c.reset}`);
+  }
+
+  if (!apply) {
+    console.log(`\n${c.dim}Dry run only. Re-run with --apply to promote these entries.${c.reset}`);
+    return;
+  }
+
+  const result = await post('/api/admin/promote', {
+    cids,
+    author,
+    reason: 'bulk promote of promotable context',
+  });
+
+  console.log(`\n${c.green}Promoted:${c.reset} ${result.updated}`);
 }
 
 async function cmdResummarizeArtifacts(args: string[]) {
@@ -472,12 +572,16 @@ async function cmdReviewQueue(args: string[]) {
   let scope: string | undefined;
   let sources: string | undefined;
   let excludeSources: string | undefined;
+  let policies: string | undefined;
+  let actions: string | undefined;
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--limit' && args[i + 1]) limit = parseInt(args[++i], 10);
     else if (args[i] === '--scope' && args[i + 1]) scope = args[++i];
     else if (args[i] === '--sources' && args[i + 1]) sources = args[++i];
     else if (args[i] === '--exclude-sources' && args[i + 1]) excludeSources = args[++i];
+    else if (args[i] === '--policies' && args[i + 1]) policies = args[++i];
+    else if (args[i] === '--actions' && args[i + 1]) actions = args[++i];
   }
 
   const params = new URLSearchParams();
@@ -486,6 +590,8 @@ async function cmdReviewQueue(args: string[]) {
   if (scope) params.set('scope', scope);
   if (sources) params.set('sources', sources);
   if (excludeSources) params.set('exclude_sources', excludeSources);
+  if (policies) params.set('policies', policies);
+  if (actions) params.set('actions', actions);
 
   const report = await get(`/api/review-queue?${params}`);
   const items = report.items || [];
@@ -502,7 +608,10 @@ async function cmdReviewQueue(args: string[]) {
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     console.log(`\n${c.bold}${String(i + 1).padStart(2)}.${c.reset} ${formatNode(item.node).trimEnd()}`);
-    console.log(`     ${c.dim}priority: ${item.priority} | severity: ${item.severity} | action: ${item.recommended_action} | trust: ${item.node.trust} | source: ${item.node.source}${c.reset}`);
+    console.log(`     ${c.dim}priority: ${item.priority} | severity: ${item.severity} | action: ${item.recommended_action} | policy: ${item.curation_policy} | trust: ${item.node.trust} | source: ${item.node.source}${c.reset}`);
+    if (item.policy_rationale) {
+      console.log(`     ${c.dim}why policy: ${item.policy_rationale}${c.reset}`);
+    }
     if (item.action_rationale) {
       console.log(`     ${c.dim}why action: ${item.action_rationale}${c.reset}`);
     }
@@ -573,9 +682,13 @@ ${c.bold}Usage:${c.reset}
   ctx doctor                                    Run health and telemetry checks
   ctx hygiene                                   Show data hygiene and likely test-data signals
   ctx cleanup-test-data [--apply] [--author=X]  Preview or stale likely test/demo entries
+  ctx cleanup-stale-prone [--apply] [--author=X]
+                                                Preview or stale active entries classified as stale-prone
+  ctx promote-candidates [--scope tag1,tag2] [--limit N] [--apply] [--author=X]
+                                                Preview or promote entries classified as promotable
   ctx resummarize-artifacts [--apply] [--source git_commit] [--limit N] [--include-stale]
                                                 Preview or update normalized summaries for stored artifacts
-  ctx review-queue [--limit N] [--include-stale] [--scope tag1,tag2] [--sources a,b] [--exclude-sources a,b]
+  ctx review-queue [--limit N] [--include-stale] [--scope tag1,tag2] [--sources a,b] [--exclude-sources a,b] [--policies a,b] [--actions a,b]
                                                 Show low-confidence or artifact-heavy entries needing review
   ctx review <cid> <action> [--reason text] [--author X] [--superseded-by CID]
                                                 Apply a curation action to one review item
@@ -626,6 +739,12 @@ async function main() {
         break;
       case 'cleanup-test-data':
         await cmdCleanupTestData(rest);
+        break;
+      case 'cleanup-stale-prone':
+        await cmdCleanupStaleProne(rest);
+        break;
+      case 'promote-candidates':
+        await cmdPromoteCandidates(rest);
         break;
       case 'resummarize-artifacts':
         await cmdResummarizeArtifacts(rest);

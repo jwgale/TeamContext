@@ -302,6 +302,8 @@ test('queryContextDetailed returns explainable ranking metadata', async () => {
   assert.ok(typeof results[0]?.quality_score === 'number');
   assert.match(results[0]?.trust_rationale || '', /consensus/);
   assert.match(results[0]?.source_rationale || '', /manual/);
+  assert.equal(results[0]?.curation_policy, 'durable');
+  assert.match(results[0]?.policy_rationale || '', /durable source|broadly retrievable/i);
   assert.deepEqual(results[0]?.matched_scope, ['retrieval']);
 });
 
@@ -350,6 +352,8 @@ test('queryContextDetailed applies quality-aware ranking to prefer higher-signal
   assert.ok((results[0]?.quality_score || 0) > (results[1]?.quality_score || 0));
   assert.ok((results[0]?.quality_reasons || []).some(reason => reason.includes('trust:consensus')));
   assert.ok((results[1]?.quality_reasons || []).some(reason => reason.includes('source:git_commit')));
+  assert.equal(results[0]?.curation_policy, 'durable');
+  assert.equal(results[1]?.curation_policy, 'stale_prone');
 });
 
 test('queryContextDetailed durable mode excludes git commit artifacts by default', async () => {
@@ -559,6 +563,49 @@ test('getReviewQueue supports scope and source filtering', async () => {
   assert.equal(report.ok, true);
   assert.equal(report.scanned, 2);
   assert.deepEqual(report.items.map(item => item.node.cid), ['session-auth-cid']);
+});
+
+test('getReviewQueue can filter promotable endorsement candidates', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:promotable',
+        cid: 'promotable-cid',
+        summary: 'Decision: adopt scoped curation policies for shared context',
+        trust: 'individual',
+        kind: 'decision',
+        tier: 'L1',
+        source: 'manual',
+        scope: ['shared-context-layer'],
+      }),
+      makeNode({
+        id: 'context_node:review-only',
+        cid: 'review-only-cid',
+        summary: 'Useful operator note for later review',
+        trust: 'individual',
+        kind: 'active_work',
+        tier: 'L2',
+        source: 'manual',
+        scope: ['shared-context-layer'],
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const report = await getReviewQueue({
+    limit: 10,
+    scope: ['shared-context-layer'],
+    policies: ['promotable'],
+    actions: ['promote'],
+  });
+
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.items.map(item => item.node.cid), ['promotable-cid']);
+  assert.equal(report.items[0]?.curation_policy, 'promotable');
+  assert.equal(report.items[0]?.recommended_action, 'promote');
 });
 
 test('getReviewQueue does not flag ordinary individual active work by default', async () => {

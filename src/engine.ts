@@ -84,6 +84,8 @@ export interface QueryMatch {
   quality_reasons: string[];
   trust_rationale: string;
   source_rationale: string;
+  curation_policy: 'durable' | 'promotable' | 'review_only' | 'stale_prone';
+  policy_rationale: string;
   matched_scope: string[];
 }
 
@@ -94,6 +96,8 @@ export interface ReviewQueueItem {
   reasons: string[];
   recommended_action: 'review' | 'promote' | 'stale';
   action_rationale: string;
+  curation_policy: 'durable' | 'promotable' | 'review_only' | 'stale_prone';
+  policy_rationale: string;
 }
 
 // --- Scope normalization (DB-backed with in-memory cache) ---
@@ -558,6 +562,41 @@ function explainSource(source: Source): string {
   }
 }
 
+export function classifyCurationPolicy(node: ContextNode): {
+  policy: 'durable' | 'promotable' | 'review_only' | 'stale_prone';
+  rationale: string;
+} {
+  const durableKinds = new Set<Kind>(['architecture', 'decision', 'convention']);
+  const durableSources = new Set<Source>(['artifact_file', 'manual', 'pr_description']);
+  const promotableKinds = new Set<Kind>(['architecture', 'decision', 'convention', 'gotcha', 'insight']);
+
+  if ((node.source === 'git_commit') || (node.source === 'agent_session' && node.kind === 'active_work')) {
+    return {
+      policy: 'stale_prone',
+      rationale: 'trace-style or temporary workflow context should usually age out unless someone promotes it',
+    };
+  }
+
+  if (node.trust !== 'stale' && (node.trust === 'authoritative' || node.trust === 'consensus') && durableKinds.has(node.kind) && durableSources.has(node.source)) {
+    return {
+      policy: 'durable',
+      rationale: 'high-trust architectural or decision context from a durable source should remain broadly retrievable',
+    };
+  }
+
+  if (node.trust === 'individual' && promotableKinds.has(node.kind) && durableSources.has(node.source)) {
+    return {
+      policy: 'promotable',
+      rationale: 'individual context from a durable source can be promoted after team validation',
+    };
+  }
+
+  return {
+    policy: 'review_only',
+    rationale: 'useful context, but it should be reviewed deliberately before becoming durable shared memory',
+  };
+}
+
 function qualitySignals(node: ContextNode, matchedScope: string[]): { score: number; reasons: string[] } {
   const reasons: string[] = [];
   let score = 0;
@@ -941,6 +980,8 @@ export async function queryContextDetailed(opts: {
         quality_reasons: quality.reasons,
         trust_rationale: explainTrust(r.trust),
         source_rationale: explainSource(r.source),
+        curation_policy: classifyCurationPolicy(r).policy,
+        policy_rationale: classifyCurationPolicy(r).rationale,
         matched_scope: matchedScope,
       };
     })
@@ -1526,11 +1567,14 @@ function reviewSignals(node: ContextNode): {
   reasons: string[];
   recommended_action: 'review' | 'promote' | 'stale';
   action_rationale: string;
+  curation_policy: 'durable' | 'promotable' | 'review_only' | 'stale_prone';
+  policy_rationale: string;
 } | null {
   const reasons: string[] = [];
   let priority = 0;
   const hasEmbedding = !!(node.embedding && node.embedding.length > 0);
   const hasWeakSummary = weakSummary(node.summary || '', node.source, node.kind);
+  const policy = classifyCurationPolicy(node);
 
   if (node.trust === 'tentative') {
     priority += 40;
@@ -1560,9 +1604,9 @@ function reviewSignals(node: ContextNode): {
 
   if (priority === 0) return null;
 
-  const recommended_action = (node.source === 'git_commit' || node.source === 'agent_session') && hasWeakSummary && !hasEmbedding
+  const recommended_action = (policy.policy === 'stale_prone') && hasWeakSummary && !hasEmbedding
     ? 'stale'
-    : node.trust === 'individual' && node.kind !== 'active_work'
+    : policy.policy === 'promotable'
       ? 'promote'
       : 'review';
 
@@ -1578,6 +1622,8 @@ function reviewSignals(node: ContextNode): {
     reasons,
     recommended_action,
     action_rationale,
+    curation_policy: policy.policy,
+    policy_rationale: policy.rationale,
   };
 }
 
@@ -1587,6 +1633,8 @@ export async function getReviewQueue(opts?: {
   scope?: string[];
   sources?: Source[];
   exclude_sources?: Source[];
+  policies?: Array<'durable' | 'promotable' | 'review_only' | 'stale_prone'>;
+  actions?: Array<'review' | 'promote' | 'stale'>;
 }): Promise<{
   ok: boolean;
   scanned: number;
@@ -1600,6 +1648,8 @@ export async function getReviewQueue(opts?: {
   });
   const allowedSources = opts?.sources && opts.sources.length > 0 ? new Set(opts.sources) : null;
   const excludedSources = opts?.exclude_sources && opts.exclude_sources.length > 0 ? new Set(opts.exclude_sources) : null;
+  const allowedPolicies = opts?.policies && opts.policies.length > 0 ? new Set(opts.policies) : null;
+  const allowedActions = opts?.actions && opts.actions.length > 0 ? new Set(opts.actions) : null;
   const items = entries
     .filter(node => {
       if (allowedSources && !allowedSources.has(node.source)) return false;
@@ -1609,6 +1659,12 @@ export async function getReviewQueue(opts?: {
     .map(node => {
       const signals = reviewSignals(node);
       return signals ? { node, ...signals } : null;
+    })
+    .filter(item => {
+      if (!item) return false;
+      if (allowedPolicies && !allowedPolicies.has(item.curation_policy)) return false;
+      if (allowedActions && !allowedActions.has(item.recommended_action)) return false;
+      return true;
     })
     .filter((item): item is ReviewQueueItem => item !== null)
     .sort((a, b) => b.priority - a.priority)

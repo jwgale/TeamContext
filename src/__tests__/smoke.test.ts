@@ -62,8 +62,13 @@ test('server smoke endpoints are reachable', async () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
     });
+    const promoteAdminResPromise = fetch(`${BASE_URL}/api/admin/promote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
 
-    const [healthRes, doctorRes, metricsRes, hygieneRes, queryRes, durableQueryRes, resummarizeRes, reviewQueueRes, reviewActionRes] = await Promise.all([
+    const [healthRes, doctorRes, metricsRes, hygieneRes, queryRes, durableQueryRes, resummarizeRes, reviewQueueRes, reviewActionRes, promoteAdminRes] = await Promise.all([
       fetch(`${BASE_URL}/health`),
       fetch(`${BASE_URL}/api/doctor`),
       fetch(`${BASE_URL}/api/metrics`),
@@ -73,6 +78,7 @@ test('server smoke endpoints are reachable', async () => {
       resummarizeResPromise,
       reviewQueueResPromise,
       reviewActionResPromise,
+      promoteAdminResPromise,
     ]);
 
     assert.equal(healthRes.status, 200);
@@ -84,16 +90,25 @@ test('server smoke endpoints are reachable', async () => {
     assert.equal(resummarizeRes.status, 200);
     assert.equal(reviewQueueRes.status, 200);
     assert.equal(reviewActionRes.status, 400);
+    assert.equal(promoteAdminRes.status, 400);
 
     const health = await healthRes.json() as { status: string; version: string };
     const doctor = await doctorRes.json() as { ok: boolean; checks: { db: { ok: boolean }; ollama: { ok: boolean } } };
     const metrics = await metricsRes.json() as { ok: boolean; counters: Record<string, number> };
-    const hygiene = await hygieneRes.json() as { ok: boolean; sampled_entries: number };
-    const query = await queryRes.json() as { ok: boolean; results: unknown[]; explain: unknown[] };
+    const hygiene = await hygieneRes.json() as {
+      ok: boolean;
+      sampled_entries: number;
+      stale_prone_entries_active?: number;
+      promotable_entries_active?: number;
+      stale_prone_cids_active?: string[];
+      promotable_cids_active?: string[];
+    };
+    const query = await queryRes.json() as { ok: boolean; results: unknown[]; explain: Array<{ curation_policy?: string; policy_rationale?: string }> };
     const durableQuery = await durableQueryRes.json() as { ok: boolean; results: unknown[] };
     const resummarize = await resummarizeRes.json() as { ok: boolean; scanned: number; entries: unknown[] };
     const reviewQueue = await reviewQueueRes.json() as { ok: boolean; scanned: number; items: Array<{ severity?: string; action_rationale?: string }> };
     const reviewAction = await reviewActionRes.json() as { error: string };
+    const promoteAdmin = await promoteAdminRes.json() as { error: string };
 
     assert.equal(health.status, 'ok');
     assert.equal(doctor.ok, true);
@@ -107,10 +122,18 @@ test('server smoke endpoints are reachable', async () => {
     assert.equal(reviewQueue.ok, true);
     assert.ok(Array.isArray(query.results));
     assert.ok(Array.isArray(query.explain));
+    if (query.explain[0]) {
+      assert.ok(['durable', 'promotable', 'review_only', 'stale_prone'].includes(query.explain[0].curation_policy || ''));
+      assert.ok(typeof query.explain[0].policy_rationale === 'string');
+    }
     assert.ok(Array.isArray(durableQuery.results));
     assert.ok(Array.isArray(resummarize.entries));
     assert.ok(Array.isArray(reviewQueue.items));
     assert.ok(typeof hygiene.sampled_entries === 'number');
+    assert.ok(typeof hygiene.stale_prone_entries_active === 'number');
+    assert.ok(typeof hygiene.promotable_entries_active === 'number');
+    assert.ok(Array.isArray(hygiene.stale_prone_cids_active));
+    assert.ok(Array.isArray(hygiene.promotable_cids_active));
     assert.ok(typeof metrics.counters.doctor_checks === 'number');
     assert.ok(typeof reviewQueue.scanned === 'number');
     if (reviewQueue.items[0]) {
@@ -118,6 +141,7 @@ test('server smoke endpoints are reachable', async () => {
       assert.ok(typeof reviewQueue.items[0].action_rationale === 'string');
     }
     assert.match(reviewAction.error, /target is required/);
+    assert.match(promoteAdmin.error, /cids array is required/);
   } finally {
     child.kill('SIGINT');
     await new Promise(resolve => child.once('exit', resolve));
