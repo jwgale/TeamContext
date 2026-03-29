@@ -152,6 +152,39 @@ async function runHygieneReport(): Promise<{
   };
 }
 
+async function runPilotSummary(): Promise<{
+  ok: boolean;
+  health: Awaited<ReturnType<typeof runDoctor>>;
+  hygiene: Awaited<ReturnType<typeof runHygieneReport>>;
+  review_queue: Awaited<ReturnType<typeof getReviewQueue>>;
+  promotable_queue: Awaited<ReturnType<typeof getReviewQueue>>;
+  recent_entries: number;
+  active_authors: number;
+  active_scopes: number;
+}> {
+  const [health, hygiene, reviewQueue, promotableQueue, entries] = await Promise.all([
+    runDoctor(),
+    runHygieneReport(),
+    getReviewQueue({ limit: 20 }),
+    getReviewQueue({ limit: 20, policies: ['promotable'], actions: ['promote'] }),
+    getRecentEntries({ limit: 50 }),
+  ]);
+
+  const activeAuthors = new Set(entries.map(entry => entry.author).filter(Boolean));
+  const activeScopes = new Set(entries.flatMap(entry => entry.scope || []).filter(Boolean));
+
+  return {
+    ok: health.ok,
+    health,
+    hygiene,
+    review_queue: reviewQueue,
+    promotable_queue: promotableQueue,
+    recent_entries: entries.length,
+    active_authors: activeAuthors.size,
+    active_scopes: activeScopes.size,
+  };
+}
+
 function createMcpServer(): McpServer {
   const mcp = new McpServer({
     name: 'shared-context-layer',
@@ -814,6 +847,10 @@ async function main() {
           } else if (url.pathname === '/api/hygiene') {
             const report = await runHygieneReport();
             res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(report));
+          } else if (url.pathname === '/api/pilot-summary') {
+            const report = await runPilotSummary();
+            res.writeHead(report.ok ? 200 : 503, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify(report));
           } else if (url.pathname === '/api/review-queue') {
             const limit = parseInt(url.searchParams.get('limit') || '25', 10);

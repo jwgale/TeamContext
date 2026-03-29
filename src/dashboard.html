@@ -118,6 +118,45 @@
       overflow: hidden;
     }
 
+    .overview-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 12px;
+      padding: 16px 18px 18px;
+    }
+
+    .overview-stat {
+      background: var(--bg-primary);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+    }
+
+    .overview-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+      margin-bottom: 6px;
+    }
+
+    .overview-value {
+      font-family: var(--font-mono);
+      font-size: 24px;
+      line-height: 1;
+      font-weight: 700;
+    }
+
+    .overview-detail {
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .overview-ok .overview-value { color: var(--accent-green); }
+    .overview-warn .overview-value { color: var(--accent-amber); }
+    .overview-bad .overview-value { color: var(--accent-red); }
+
     .card-header {
       display: flex;
       align-items: center;
@@ -455,6 +494,10 @@
       .grid {
         grid-template-columns: 1fr;
       }
+
+      .overview-grid {
+        grid-template-columns: 1fr 1fr;
+      }
     }
   </style>
 </head>
@@ -470,6 +513,23 @@
 </header>
 
 <div class="grid">
+
+  <div class="card full-width">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-cyan)"></span>
+        Pilot Overview
+      </div>
+      <span class="card-count" id="overview-count">live</span>
+    </div>
+    <div class="overview-grid" id="overview-body" aria-label="Pilot overview metrics">
+      <div class="overview-stat">
+        <div class="overview-label">Loading</div>
+        <div class="overview-value">...</div>
+        <div class="overview-detail">Fetching operator state</div>
+      </div>
+    </div>
+  </div>
 
   <!-- Timeline -->
   <div class="card full-width">
@@ -757,16 +817,77 @@ function renderAgents(entries) {
   }).join('');
 }
 
+function renderOverview(doctor, hygiene, reviewQueue, logEntries) {
+  const el = document.getElementById('overview-body');
+  const activeAgents = new Set((logEntries || []).map(entry => entry.author).filter(Boolean)).size;
+  const reviewItems = (reviewQueue?.items || []).length;
+  const promotable = hygiene?.promotable_entries_active || 0;
+  const staleProne = hygiene?.stale_prone_entries_active || 0;
+  const likelyTest = hygiene?.likely_test_entries_active || 0;
+  const healthOk = !!doctor?.ok;
+
+  const stats = [
+    {
+      label: 'Health',
+      value: healthOk ? 'OK' : 'DEG',
+      detail: healthOk ? 'DB and Ollama reachable' : 'One or more checks degraded',
+      cls: healthOk ? 'overview-ok' : 'overview-bad',
+    },
+    {
+      label: 'Review Queue',
+      value: String(reviewItems),
+      detail: 'Entries currently needing curation',
+      cls: reviewItems === 0 ? 'overview-ok' : 'overview-warn',
+    },
+    {
+      label: 'Promotable',
+      value: String(promotable),
+      detail: 'Candidates for endorsement or promotion',
+      cls: promotable === 0 ? 'overview-ok' : 'overview-warn',
+    },
+    {
+      label: 'Stale-Prone',
+      value: String(staleProne),
+      detail: 'Temporary trace-style entries still active',
+      cls: staleProne === 0 ? 'overview-ok' : 'overview-warn',
+    },
+    {
+      label: 'Test Noise',
+      value: String(likelyTest),
+      detail: 'Likely test/demo records still active',
+      cls: likelyTest === 0 ? 'overview-ok' : 'overview-bad',
+    },
+    {
+      label: 'Active Authors',
+      value: String(activeAgents),
+      detail: 'Distinct authors in the recent timeline',
+      cls: 'overview-ok',
+    },
+  ];
+
+  el.innerHTML = stats.map(stat => `
+    <div class="overview-stat ${stat.cls}">
+      <div class="overview-label">${escapeHtml(stat.label)}</div>
+      <div class="overview-value">${escapeHtml(stat.value)}</div>
+      <div class="overview-detail">${escapeHtml(stat.detail)}</div>
+    </div>
+  `).join('');
+}
+
 // --- Data fetching ---
 
 async function refresh() {
   try {
-    const [logData, conflictData, signalData] = await Promise.all([
+    const [logData, conflictData, signalData, doctorData, hygieneData, reviewQueueData] = await Promise.all([
       fetchJson('/api/log?limit=15'),
       fetchJson('/api/conflicts'),
       fetchJson('/api/signals?limit=15'),
+      fetchJson('/api/doctor'),
+      fetchJson('/api/hygiene'),
+      fetchJson('/api/review-queue?limit=10'),
     ]);
 
+    renderOverview(doctorData, hygieneData, reviewQueueData, logData.entries || []);
     renderTimeline(logData.entries || []);
     renderConflicts(conflictData.conflicts || []);
     renderSignals(signalData.signals || []);

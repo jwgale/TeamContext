@@ -57,6 +57,7 @@ test('server smoke endpoints are reachable', async () => {
       body: JSON.stringify({ source: 'git_commit', limit: 5 }),
     });
     const reviewQueueResPromise = fetch(`${BASE_URL}/api/review-queue?limit=5&scope=shared-context-layer&exclude_sources=git_commit`);
+    const pilotSummaryResPromise = fetch(`${BASE_URL}/api/pilot-summary`);
     const reviewActionResPromise = fetch(`${BASE_URL}/api/review-queue/action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -68,7 +69,7 @@ test('server smoke endpoints are reachable', async () => {
       body: JSON.stringify({}),
     });
 
-    const [healthRes, doctorRes, metricsRes, hygieneRes, queryRes, durableQueryRes, resummarizeRes, reviewQueueRes, reviewActionRes, promoteAdminRes] = await Promise.all([
+    const [healthRes, doctorRes, metricsRes, hygieneRes, queryRes, durableQueryRes, resummarizeRes, reviewQueueRes, pilotSummaryRes, reviewActionRes, promoteAdminRes] = await Promise.all([
       fetch(`${BASE_URL}/health`),
       fetch(`${BASE_URL}/api/doctor`),
       fetch(`${BASE_URL}/api/metrics`),
@@ -77,6 +78,7 @@ test('server smoke endpoints are reachable', async () => {
       durableQueryResPromise,
       resummarizeResPromise,
       reviewQueueResPromise,
+      pilotSummaryResPromise,
       reviewActionResPromise,
       promoteAdminResPromise,
     ]);
@@ -89,6 +91,7 @@ test('server smoke endpoints are reachable', async () => {
     assert.equal(durableQueryRes.status, 200);
     assert.equal(resummarizeRes.status, 200);
     assert.equal(reviewQueueRes.status, 200);
+    assert.equal(pilotSummaryRes.status, 200);
     assert.equal(reviewActionRes.status, 400);
     assert.equal(promoteAdminRes.status, 400);
 
@@ -107,6 +110,13 @@ test('server smoke endpoints are reachable', async () => {
     const durableQuery = await durableQueryRes.json() as { ok: boolean; results: unknown[] };
     const resummarize = await resummarizeRes.json() as { ok: boolean; scanned: number; entries: unknown[] };
     const reviewQueue = await reviewQueueRes.json() as { ok: boolean; scanned: number; items: Array<{ severity?: string; action_rationale?: string }> };
+    const pilotSummary = await pilotSummaryRes.json() as {
+      ok: boolean;
+      review_queue: { items: unknown[] };
+      promotable_queue: { items: unknown[] };
+      active_authors: number;
+      active_scopes: number;
+    };
     const reviewAction = await reviewActionRes.json() as { error: string };
     const promoteAdmin = await promoteAdminRes.json() as { error: string };
 
@@ -120,6 +130,7 @@ test('server smoke endpoints are reachable', async () => {
     assert.equal(durableQuery.ok, true);
     assert.equal(resummarize.ok, true);
     assert.equal(reviewQueue.ok, true);
+    assert.equal(pilotSummary.ok, true);
     assert.ok(Array.isArray(query.results));
     assert.ok(Array.isArray(query.explain));
     if (query.explain[0]) {
@@ -129,6 +140,8 @@ test('server smoke endpoints are reachable', async () => {
     assert.ok(Array.isArray(durableQuery.results));
     assert.ok(Array.isArray(resummarize.entries));
     assert.ok(Array.isArray(reviewQueue.items));
+    assert.ok(Array.isArray(pilotSummary.review_queue.items));
+    assert.ok(Array.isArray(pilotSummary.promotable_queue.items));
     assert.ok(typeof hygiene.sampled_entries === 'number');
     assert.ok(typeof hygiene.stale_prone_entries_active === 'number');
     assert.ok(typeof hygiene.promotable_entries_active === 'number');
@@ -136,6 +149,8 @@ test('server smoke endpoints are reachable', async () => {
     assert.ok(Array.isArray(hygiene.promotable_cids_active));
     assert.ok(typeof metrics.counters.doctor_checks === 'number');
     assert.ok(typeof reviewQueue.scanned === 'number');
+    assert.ok(typeof pilotSummary.active_authors === 'number');
+    assert.ok(typeof pilotSummary.active_scopes === 'number');
     if (reviewQueue.items[0]) {
       assert.ok(['low', 'medium', 'high'].includes(reviewQueue.items[0].severity || ''));
       assert.ok(typeof reviewQueue.items[0].action_rationale === 'string');

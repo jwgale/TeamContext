@@ -370,6 +370,117 @@ async function cmdDoctor() {
   }
 }
 
+async function cmdPilotReport() {
+  const report = await get('/api/pilot-summary');
+
+  console.log(`\n${c.bold}SCL Pilot Report${c.reset}\n`);
+  console.log(`  Health:             ${report.ok ? c.green + 'ok' : c.red + 'degraded'}${c.reset}`);
+  console.log(`  Review queue:       ${report.review_queue.items.length}`);
+  console.log(`  Promotable queue:   ${report.promotable_queue.items.length}`);
+  console.log(`  Stale-prone active: ${report.hygiene.stale_prone_entries_active}`);
+  console.log(`  Test noise active:  ${report.hygiene.likely_test_entries_active}`);
+  console.log(`  Recent entries:     ${report.recent_entries}`);
+  console.log(`  Active authors:     ${report.active_authors}`);
+  console.log(`  Active scopes:      ${report.active_scopes}`);
+
+  if (report.review_queue.items.length > 0) {
+    console.log(`\n${c.bold}Top Review Items${c.reset}`);
+    for (const item of report.review_queue.items.slice(0, 5)) {
+      console.log(`  ${item.node.cid}  ${item.node.summary}`);
+      console.log(`    ${c.dim}${item.recommended_action} | ${item.curation_policy} | ${item.policy_rationale}${c.reset}`);
+    }
+  }
+
+  if (report.promotable_queue.items.length > 0) {
+    console.log(`\n${c.bold}Top Promotable Candidates${c.reset}`);
+    for (const item of report.promotable_queue.items.slice(0, 5)) {
+      console.log(`  ${item.node.cid}  ${item.node.summary}`);
+      console.log(`    ${c.dim}${item.policy_rationale}${c.reset}`);
+    }
+  }
+}
+
+function buildPilotWeeklyReport(report: any, weekLabel: string, scopeLabel: string): string {
+  const reviewItems = report.review_queue.items || [];
+  const promotableItems = report.promotable_queue.items || [];
+  const date = new Date().toISOString().slice(0, 10);
+
+  const topReview = reviewItems.slice(0, 3).map((item: any) =>
+    `- ${item.node.cid}: ${item.node.summary} (${item.recommended_action}, ${item.curation_policy})`
+  ).join('\n') || '- none';
+
+  const topPromotable = promotableItems.slice(0, 3).map((item: any) =>
+    `- ${item.node.cid}: ${item.node.summary}`
+  ).join('\n') || '- none';
+
+  return [
+    `Pilot weekly report for ${weekLabel}`,
+    '',
+    `Date: ${date}`,
+    `Scope: ${scopeLabel}`,
+    '',
+    'System state:',
+    `- Health: ${report.ok ? 'ok' : 'degraded'}`,
+    `- Review queue: ${report.review_queue.items.length}`,
+    `- Promotable queue: ${report.promotable_queue.items.length}`,
+    `- Stale-prone active: ${report.hygiene.stale_prone_entries_active}`,
+    `- Likely test noise active: ${report.hygiene.likely_test_entries_active}`,
+    `- Recent entries: ${report.recent_entries}`,
+    `- Active authors: ${report.active_authors}`,
+    `- Active scopes: ${report.active_scopes}`,
+    '',
+    'Top review items:',
+    topReview,
+    '',
+    'Top promotable candidates:',
+    topPromotable,
+    '',
+    'Operator observations:',
+    '- Add concrete value signals here.',
+    '- Add false positives, stale-memory incidents, or missing-context failures here.',
+    '- Add cleanup or promotion decisions made during the weekly review here.',
+    '',
+    'Next changes to prioritize:',
+    '-',
+    '-',
+    '-',
+  ].join('\n');
+}
+
+async function cmdPilotWeeklyReport(args: string[]) {
+  let week = 'current-week';
+  let author = process.env.SCL_AUTHOR || process.env.USER || 'unknown';
+  let scope = 'shared-context-layer';
+  const record = args.includes('--record');
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--week' && args[i + 1]) week = args[++i];
+    else if (args[i] === '--author' && args[i + 1]) author = args[++i];
+    else if (args[i] === '--scope' && args[i + 1]) scope = args[++i];
+  }
+
+  const report = await get('/api/pilot-summary');
+  const content = buildPilotWeeklyReport(report, week, scope);
+
+  console.log(`\n${c.bold}Pilot Weekly Report${c.reset}\n`);
+  console.log(content);
+
+  if (!record) {
+    console.log(`\n${c.dim}Dry run only. Re-run with --record to store this report in SCL.${c.reset}`);
+    return;
+  }
+
+  const result = await post('/api/record', {
+    author,
+    kind: 'insight',
+    source: 'manual',
+    scope: ['shared-context-layer', 'phase-3', 'pilot', 'weekly-report'],
+    content,
+  });
+
+  console.log(`\n${c.green}Recorded${c.reset} ${c.dim}(${result.cid})${c.reset}`);
+}
+
 async function cmdHygiene() {
   const report = await get('/api/hygiene');
 
@@ -680,6 +791,9 @@ ${c.bold}Usage:${c.reset}
   ctx signals [--limit N] [--scope tag]         Voting signal analysis
   ctx observe <note>                            Record a human observation
   ctx doctor                                    Run health and telemetry checks
+  ctx pilot-report                              Show pilot-oriented health and curation summary
+  ctx pilot-weekly-report [--week W] [--scope tag] [--author X] [--record]
+                                                Generate a weekly pilot report and optionally record it into SCL
   ctx hygiene                                   Show data hygiene and likely test-data signals
   ctx cleanup-test-data [--apply] [--author=X]  Preview or stale likely test/demo entries
   ctx cleanup-stale-prone [--apply] [--author=X]
@@ -733,6 +847,12 @@ async function main() {
         break;
       case 'doctor':
         await cmdDoctor();
+        break;
+      case 'pilot-report':
+        await cmdPilotReport();
+        break;
+      case 'pilot-weekly-report':
+        await cmdPilotWeeklyReport(rest);
         break;
       case 'hygiene':
         await cmdHygiene();
