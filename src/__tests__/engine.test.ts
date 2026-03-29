@@ -9,6 +9,7 @@ import {
   getStatus,
   getVotingSignals,
   getRecentEntries,
+  initSession,
   queryContext,
   queryContextDetailed,
   recordContext,
@@ -51,6 +52,10 @@ class FakeDb {
         results = results.filter(node => node.tier === 'L1');
       }
 
+      if (sql.includes("tier = 'L0'")) {
+        results = results.filter(node => node.tier === 'L0');
+      }
+
       if (sql.includes("trust != 'stale'")) {
         results = results.filter(node => node.trust !== 'stale');
       }
@@ -74,9 +79,17 @@ class FakeDb {
         results = results.filter(node => !excluded.has(node.source));
       }
 
+      if (sql.includes("source != 'git_commit'")) {
+        results = results.filter(node => node.source !== 'git_commit');
+      }
+
       if (sql.includes('trust IN $allowed_trusts')) {
         const trusts = new Set((params.allowed_trusts as string[]) || []);
         results = results.filter(node => trusts.has(node.trust));
+      }
+
+      if (sql.includes('author != $agent')) {
+        results = results.filter(node => node.author !== params.agent);
       }
 
       if (sql.includes('scope CONTAINSANY $scope')) {
@@ -111,6 +124,10 @@ class FakeDb {
       return [results as T];
     }
 
+    if (sql.startsWith('SELECT *, in.cid AS in_cid')) {
+      return [[] as T];
+    }
+
     if (sql.startsWith('UPDATE $id SET trust =')) {
       const id = params.id as string;
       const node = this.contextNodes.find(entry => entry.id === id);
@@ -130,6 +147,10 @@ class FakeDb {
 
     if (sql.startsWith('CREATE audit_log')) {
       this.auditLogs.push({ sql, ...params });
+      return [[] as T];
+    }
+
+    if (sql.startsWith('CREATE context_view')) {
       return [[] as T];
     }
 
@@ -355,6 +376,8 @@ test('queryContextDetailed applies quality-aware ranking to prefer higher-signal
   assert.ok((results[1]?.quality_reasons || []).some(reason => reason.includes('source:git_commit')));
   assert.equal(results[0]?.curation_policy, 'durable');
   assert.equal(results[1]?.curation_policy, 'stale_prone');
+  assert.ok((results[0]?.quality_reasons || []).some(reason => reason.includes('policy:durable')));
+  assert.ok((results[1]?.quality_reasons || []).some(reason => reason.includes('policy:stale_prone')));
 });
 
 test('queryContextDetailed durable mode excludes git commit artifacts by default', async () => {
@@ -836,6 +859,90 @@ test('getStatus excludes stale recent decisions', async () => {
     status.recent_decisions.map(node => node.cid),
     ['decision-cid']
   );
+});
+
+test('initSession excludes the requesting agent active work and git commit trace items', async () => {
+  const now = new Date().toISOString();
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:arch',
+        cid: 'arch-cid',
+        tier: 'L0',
+        trust: 'consensus',
+        kind: 'architecture',
+        source: 'artifact_file',
+        author: 'other-agent',
+        scope: ['shared-context-layer'],
+        occurred_at: now,
+      }),
+      makeNode({
+        id: 'context_node:decision',
+        cid: 'decision-cid',
+        tier: 'L1',
+        trust: 'consensus',
+        kind: 'decision',
+        source: 'manual',
+        author: 'other-agent',
+        scope: ['shared-context-layer'],
+        occurred_at: now,
+      }),
+      makeNode({
+        id: 'context_node:commit',
+        cid: 'commit-cid',
+        tier: 'L1',
+        trust: 'consensus',
+        kind: 'decision',
+        source: 'git_commit',
+        author: 'other-agent',
+        scope: ['shared-context-layer'],
+        occurred_at: now,
+      }),
+      makeNode({
+        id: 'context_node:self-work',
+        cid: 'self-work-cid',
+        tier: 'L2',
+        trust: 'individual',
+        kind: 'active_work',
+        source: 'manual',
+        author: 'agent-a',
+        scope: ['shared-context-layer'],
+        occurred_at: now,
+      }),
+      makeNode({
+        id: 'context_node:other-work',
+        cid: 'other-work-cid',
+        tier: 'L2',
+        trust: 'individual',
+        kind: 'active_work',
+        source: 'manual',
+        author: 'agent-b',
+        scope: ['shared-context-layer'],
+        occurred_at: now,
+      }),
+      makeNode({
+        id: 'context_node:work-commit',
+        cid: 'work-commit-cid',
+        tier: 'L2',
+        trust: 'individual',
+        kind: 'active_work',
+        source: 'git_commit',
+        author: 'agent-b',
+        scope: ['shared-context-layer'],
+        occurred_at: now,
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const session = await initSession({ scope: ['shared-context-layer'], agent: 'agent-a' });
+
+  assert.deepEqual(session.architecture.map(node => node.cid), ['arch-cid']);
+  assert.deepEqual(session.recent_decisions.map(node => node.cid), ['decision-cid']);
+  assert.deepEqual(session.active_work.map(node => node.cid), ['other-work-cid']);
 });
 
 test('getVotingSignals respects scope filtering', async () => {

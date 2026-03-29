@@ -706,6 +706,19 @@ function qualitySignals(node: ContextNode, matchedScope: string[]): { score: num
     reasons.push(`scope:+${scopeBoost.toFixed(3)}`);
   }
 
+  const policy = classifyCurationPolicy(node).policy;
+  const policyBoost = policy === 'durable'
+    ? 0.025
+    : policy === 'promotable'
+      ? 0.01
+      : policy === 'stale_prone'
+        ? -0.02
+        : 0;
+  if (policyBoost !== 0) {
+    score += policyBoost;
+    reasons.push(`policy:${policy}${policyBoost > 0 ? '+' : ''}${policyBoost.toFixed(3)}`);
+  }
+
   return { score, reasons };
 }
 
@@ -1459,14 +1472,14 @@ export async function getStatus(opts?: {
 
   // Active L2 work items
   const [activeWork] = await db.query<[ContextNode[]]>(
-    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L2' AND trust != 'stale' ${scopeFilter} ORDER BY occurred_at DESC LIMIT 20`,
+    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L2' AND trust != 'stale' AND source != 'git_commit' ${scopeFilter} ORDER BY occurred_at DESC LIMIT 20`,
     params
   );
 
   // Recent L1 decisions (last 24 hours)
   const oneDayAgo = new DateTime(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
   const [recentDecisions] = await db.query<[ContextNode[]]>(
-    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L1' AND trust != 'stale' AND occurred_at >= $since ${scopeFilter} ORDER BY occurred_at DESC LIMIT 20`,
+    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L1' AND trust != 'stale' AND source != 'git_commit' AND occurred_at >= $since ${scopeFilter} ORDER BY occurred_at DESC LIMIT 20`,
     { ...params, since: oneDayAgo }
   );
 
@@ -1496,6 +1509,8 @@ export async function initSession(opts?: {
     namespace: normalizeNamespace(opts?.namespace),
     allowed_access: allowedAccessLevels(opts?.access_max),
   };
+  const agentFilter = opts?.agent ? `AND author != $agent` : '';
+  if (opts?.agent) params.agent = opts.agent;
 
   if (opts?.scope && opts.scope.length > 0) {
     const expandedScope = expandScopeForQuery(opts.scope);
@@ -1505,20 +1520,20 @@ export async function initSession(opts?: {
 
   // L0 architecture — always loaded
   const [architecture] = await db.query<[ContextNode[]]>(
-    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L0' AND trust != 'stale' ${scopeFilter} ORDER BY occurred_at DESC`,
+    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L0' AND trust != 'stale' AND source != 'git_commit' ${scopeFilter} ORDER BY occurred_at DESC`,
     params
   );
 
   // L1 recent decisions relevant to scope
   const oneWeekAgo = new DateTime(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString());
   const [recentDecisions] = await db.query<[ContextNode[]]>(
-    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L1' AND trust != 'stale' AND occurred_at >= $since ${scopeFilter} ORDER BY occurred_at DESC LIMIT 10`,
+    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L1' AND trust != 'stale' AND source != 'git_commit' AND occurred_at >= $since ${scopeFilter} ORDER BY occurred_at DESC LIMIT 10`,
     { ...params, since: oneWeekAgo }
   );
 
   // L2 active work by other agents in overlapping scope
   const [activeWork] = await db.query<[ContextNode[]]>(
-    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L2' AND trust != 'stale' ${scopeFilter} ORDER BY occurred_at DESC LIMIT 10`,
+    `SELECT * FROM context_node WHERE namespace = $namespace AND access_level IN $allowed_access AND tier = 'L2' AND trust != 'stale' AND source != 'git_commit' ${agentFilter} ${scopeFilter} ORDER BY occurred_at DESC LIMIT 10`,
     params
   );
 
