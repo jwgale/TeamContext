@@ -401,52 +401,25 @@ async function cmdPilotReport() {
   }
 }
 
-function buildPilotWeeklyReport(report: any, weekLabel: string, scopeLabel: string): string {
-  const reviewItems = report.review_queue.items || [];
-  const promotableItems = report.promotable_queue.items || [];
-  const date = new Date().toISOString().slice(0, 10);
+async function cmdPilotChecklist() {
+  const checklist = await get('/api/pilot-checklist');
+  const items = checklist.items || [];
 
-  const topReview = reviewItems.slice(0, 3).map((item: any) =>
-    `- ${item.node.cid}: ${item.node.summary} (${item.recommended_action}, ${item.curation_policy})`
-  ).join('\n') || '- none';
+  console.log(`\n${c.bold}Pilot Checklist${c.reset}\n`);
+  if (items.length === 0) {
+    console.log(`  ${c.dim}No checklist items returned.${c.reset}`);
+    return;
+  }
 
-  const topPromotable = promotableItems.slice(0, 3).map((item: any) =>
-    `- ${item.node.cid}: ${item.node.summary}`
-  ).join('\n') || '- none';
-
-  return [
-    `Pilot weekly report for ${weekLabel}`,
-    '',
-    `Date: ${date}`,
-    `Scope: ${scopeLabel}`,
-    '',
-    'System state:',
-    `- Health: ${report.ok ? 'ok' : 'degraded'}`,
-    `- Review queue: ${report.review_queue.items.length}`,
-    `- Trace backlog: ${report.review_queue_backlog}`,
-    `- Promotable queue: ${report.promotable_queue.items.length}`,
-    `- Stale-prone active: ${report.hygiene.stale_prone_entries_active}`,
-    `- Likely test noise active: ${report.hygiene.likely_test_entries_active}`,
-    `- Recent entries: ${report.recent_entries}`,
-    `- Active authors: ${report.active_authors}`,
-    `- Active scopes: ${report.active_scopes}`,
-    '',
-    'Top review items:',
-    topReview,
-    '',
-    'Top promotable candidates:',
-    topPromotable,
-    '',
-    'Operator observations:',
-    '- Add concrete value signals here.',
-    '- Add false positives, stale-memory incidents, or missing-context failures here.',
-    '- Add cleanup or promotion decisions made during the weekly review here.',
-    '',
-    'Next changes to prioritize:',
-    '-',
-    '-',
-    '-',
-  ].join('\n');
+  for (const item of items) {
+    const badge = item.status === 'pass'
+      ? `${c.green}pass${c.reset}`
+      : item.status === 'warn'
+        ? `${c.yellow}warn${c.reset}`
+        : `${c.red}fail${c.reset}`;
+    console.log(`  ${item.label}: ${badge}`);
+    console.log(`    ${c.dim}${item.detail}${c.reset}`);
+  }
 }
 
 async function cmdPilotWeeklyReport(args: string[]) {
@@ -461,8 +434,8 @@ async function cmdPilotWeeklyReport(args: string[]) {
     else if (args[i] === '--scope' && args[i + 1]) scope = args[++i];
   }
 
-  const report = await get('/api/pilot-summary');
-  const content = buildPilotWeeklyReport(report, week, scope);
+  const preview = await get(`/api/pilot-weekly-report?week=${encodeURIComponent(week)}&scope=${encodeURIComponent(scope)}`);
+  const content = preview.content;
 
   console.log(`\n${c.bold}Pilot Weekly Report${c.reset}\n`);
   console.log(content);
@@ -799,6 +772,7 @@ ${c.bold}Usage:${c.reset}
   ctx observe <note>                            Record a human observation
   ctx doctor                                    Run health and telemetry checks
   ctx pilot-report                              Show pilot-oriented health and curation summary
+  ctx pilot-checklist                           Show operator checks for the current pilot state
   ctx pilot-weekly-report [--week W] [--scope tag] [--author X] [--record]
                                                 Generate a weekly pilot report and optionally record it into SCL
   ctx hygiene                                   Show data hygiene and likely test-data signals
@@ -857,6 +831,9 @@ async function main() {
         break;
       case 'pilot-report':
         await cmdPilotReport();
+        break;
+      case 'pilot-checklist':
+        await cmdPilotChecklist();
         break;
       case 'pilot-weekly-report':
         await cmdPilotWeeklyReport(rest);

@@ -226,6 +226,92 @@
       cursor: wait;
     }
 
+    .checklist-list {
+      padding: 10px 18px 18px;
+      display: grid;
+      gap: 10px;
+    }
+
+    .checklist-item {
+      background: var(--bg-primary);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+    }
+
+    .checklist-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 6px;
+    }
+
+    .checklist-label {
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .checklist-status {
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+    }
+
+    .checklist-status.pass {
+      color: var(--accent-green);
+      border-color: rgba(52, 211, 153, 0.35);
+    }
+
+    .checklist-status.warn {
+      color: var(--accent-amber);
+      border-color: rgba(245, 158, 11, 0.35);
+    }
+
+    .checklist-status.fail {
+      color: var(--accent-red);
+      border-color: rgba(239, 68, 68, 0.35);
+    }
+
+    .checklist-detail {
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .snapshot-body {
+      padding: 14px 18px 18px;
+      display: grid;
+      gap: 12px;
+    }
+
+    .snapshot-controls {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .snapshot-preview {
+      background: var(--bg-primary);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      max-height: 340px;
+      overflow: auto;
+      white-space: pre-wrap;
+    }
+
+    .snapshot-meta {
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
     .card-header {
       display: flex;
       align-items: center;
@@ -656,6 +742,19 @@
     </div>
   </div>
 
+  <div class="card">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-amber)"></span>
+        Operator Checklist
+      </div>
+      <span class="card-count" id="checklist-count">0</span>
+    </div>
+    <div class="checklist-list" id="checklist-body" role="list" aria-label="Pilot operator checklist">
+      <div class="empty-state">Loading&hellip;</div>
+    </div>
+  </div>
+
   <!-- Voting Signals -->
   <div class="card full-width">
     <div class="card-header">
@@ -667,6 +766,23 @@
     </div>
     <div class="card-body" id="signals-body" aria-label="Voting signal analysis">
       <div class="empty-state">Loading&hellip;</div>
+    </div>
+  </div>
+
+  <div class="card full-width">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-blue)"></span>
+        Weekly Snapshot
+      </div>
+      <span class="card-count" id="snapshot-count">preview</span>
+    </div>
+    <div class="snapshot-body">
+      <div class="snapshot-controls">
+        <button class="action-btn" id="snapshot-copy">Copy Markdown</button>
+      </div>
+      <div class="snapshot-meta" id="snapshot-meta">Loading preview&hellip;</div>
+      <pre class="snapshot-preview" id="snapshot-preview">Loading&hellip;</pre>
     </div>
   </div>
 
@@ -1017,22 +1133,57 @@ function renderPilotActions(reviewQueue) {
   });
 }
 
+function renderChecklist(data) {
+  const el = document.getElementById('checklist-body');
+  const items = data?.items || [];
+  document.getElementById('checklist-count').textContent = items.length;
+
+  if (items.length === 0) {
+    el.innerHTML = '<div class="empty-state">No checklist items returned</div>';
+    return;
+  }
+
+  el.innerHTML = items.map(item => `
+    <div class="checklist-item" role="listitem">
+      <div class="checklist-row">
+        <div class="checklist-label">${escapeHtml(item.label)}</div>
+        <div class="checklist-status ${escapeHtml(item.status)}">${escapeHtml(item.status)}</div>
+      </div>
+      <div class="checklist-detail">${escapeHtml(item.detail)}</div>
+    </div>
+  `).join('');
+}
+
+function renderWeeklySnapshot(data) {
+  const preview = document.getElementById('snapshot-preview');
+  const meta = document.getElementById('snapshot-meta');
+  const content = data?.content || 'No weekly preview available.';
+  const generatedAt = data?.generated_at ? new Date(data.generated_at).toLocaleString() : 'unknown time';
+
+  preview.textContent = content;
+  meta.textContent = `Generated ${generatedAt} for ${data?.week || 'current-week'} in scope ${data?.scope || 'shared-context-layer'}.`;
+}
+
 // --- Data fetching ---
 
 async function refresh() {
   try {
     const since = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
-    const [logData, conflictData, signalData, doctorData, hygieneData, reviewQueueData] = await Promise.all([
+    const [logData, conflictData, signalData, doctorData, hygieneData, reviewQueueData, checklistData, snapshotData] = await Promise.all([
       fetchJson('/api/log?limit=15'),
       fetchJson('/api/conflicts'),
       fetchJson('/api/signals?limit=15'),
       fetchJson('/api/doctor'),
       fetchJson('/api/hygiene'),
       fetchJson(`/api/review-queue?limit=10&since=${encodeURIComponent(since)}&exclude_sources=git_commit&pilot_mode=true`),
+      fetchJson('/api/pilot-checklist'),
+      fetchJson('/api/pilot-weekly-report?week=current-week&scope=shared-context-layer'),
     ]);
 
     renderOverview(doctorData, hygieneData, reviewQueueData, logData.entries || []);
     renderPilotActions(reviewQueueData);
+    renderChecklist(checklistData);
+    renderWeeklySnapshot(snapshotData);
     renderTimeline(logData.entries || []);
     renderConflicts(conflictData.conflicts || []);
     renderSignals(signalData.signals || []);
@@ -1062,6 +1213,16 @@ setInterval(() => {
 }, 1000);
 
 // Initial load
+document.getElementById('snapshot-copy').addEventListener('click', async () => {
+  const content = document.getElementById('snapshot-preview').textContent || '';
+  try {
+    await navigator.clipboard.writeText(content);
+    document.getElementById('snapshot-meta').textContent = 'Weekly snapshot copied to clipboard.';
+  } catch (err) {
+    alert(`Copy failed: ${err.message}`);
+  }
+});
+
 refresh();
 </script>
 </body>

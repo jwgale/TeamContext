@@ -83,6 +83,7 @@ These are the fastest sanity checks after startup:
 npm run build
 node dist/cli.js doctor
 node dist/cli.js pilot-report
+node dist/cli.js pilot-checklist
 node dist/cli.js pilot-weekly-report --week week-1
 node dist/cli.js hygiene
 node dist/cli.js review-queue --limit 10
@@ -97,13 +98,21 @@ Useful URLs:
 
 ## CLI Workflows
 
-The CLI is intended to be the primary operator surface during the pilot.
+The CLI remains the primary operator surface during the pilot, but the dashboard now exposes the same top-level pilot state with:
+
+- Pilot Overview
+- Pilot Actions
+- Operator Checklist
+- Weekly Snapshot preview
 
 Examples:
 
 ```bash
 # Query durable context with explanations
 node dist/cli.js query "shared context" --mode durable --limit 5 --explain
+
+# Show the current pilot checklist
+node dist/cli.js pilot-checklist
 
 # Review entries that still need curation
 node dist/cli.js review-queue --limit 10

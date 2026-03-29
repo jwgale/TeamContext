@@ -187,6 +187,117 @@ async function runPilotSummary(): Promise<{
   };
 }
 
+type PilotChecklistItem = {
+  id: string;
+  label: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+};
+
+function buildPilotChecklist(summary: Awaited<ReturnType<typeof runPilotSummary>>): PilotChecklistItem[] {
+  const reviewCount = summary.review_queue.items.length;
+  const promotableCount = summary.promotable_queue.items.length;
+  const staleProneCount = summary.hygiene.stale_prone_entries_active;
+  const likelyTestCount = summary.hygiene.likely_test_entries_active;
+
+  return [
+    {
+      id: 'health',
+      label: 'Service health',
+      status: summary.ok ? 'pass' : 'fail',
+      detail: summary.ok ? 'Doctor checks and pilot summary are healthy.' : 'Service is degraded and needs operator attention first.',
+    },
+    {
+      id: 'review-queue',
+      label: 'Actionable review queue',
+      status: reviewCount === 0 ? 'pass' : reviewCount <= 5 ? 'warn' : 'fail',
+      detail: reviewCount === 0
+        ? 'No current review backlog in the 14-day pilot window.'
+        : `${reviewCount} item(s) still need human review or curation.`,
+    },
+    {
+      id: 'promotions',
+      label: 'Promotable candidates',
+      status: promotableCount === 0 ? 'pass' : 'warn',
+      detail: promotableCount === 0
+        ? 'No promotable items are waiting on endorsement.'
+        : `${promotableCount} item(s) are ready for explicit promotion review.`,
+    },
+    {
+      id: 'trace-backlog',
+      label: 'Trace backlog',
+      status: staleProneCount === 0 ? 'pass' : staleProneCount <= 10 ? 'warn' : 'fail',
+      detail: staleProneCount === 0
+        ? 'No stale-prone active trace items are accumulating.'
+        : `${staleProneCount} stale-prone active item(s) are still in the working set.`,
+    },
+    {
+      id: 'test-noise',
+      label: 'Test/demo noise',
+      status: likelyTestCount === 0 ? 'pass' : 'fail',
+      detail: likelyTestCount === 0
+        ? 'No likely test/demo entries are active.'
+        : `${likelyTestCount} likely test/demo item(s) are still active and should be cleaned up.`,
+    },
+  ];
+}
+
+function buildPilotWeeklyReport(summary: Awaited<ReturnType<typeof runPilotSummary>>, weekLabel: string, scopeLabel: string): string {
+  const reviewItems = summary.review_queue.items || [];
+  const promotableItems = summary.promotable_queue.items || [];
+  const checklist = buildPilotChecklist(summary);
+  const date = new Date().toISOString().slice(0, 10);
+
+  const topReview = reviewItems.slice(0, 3).map((item: any) =>
+    `- ${item.node.cid}: ${item.node.summary} (${item.recommended_action}, ${item.curation_policy})`
+  ).join('\n') || '- none';
+
+  const topPromotable = promotableItems.slice(0, 3).map((item: any) =>
+    `- ${item.node.cid}: ${item.node.summary}`
+  ).join('\n') || '- none';
+
+  const checklistLines = checklist.map(item =>
+    `- ${item.label}: ${item.status} - ${item.detail}`
+  ).join('\n');
+
+  return [
+    `Pilot weekly report for ${weekLabel}`,
+    '',
+    `Date: ${date}`,
+    `Scope: ${scopeLabel}`,
+    '',
+    'System state:',
+    `- Health: ${summary.ok ? 'ok' : 'degraded'}`,
+    `- Review queue: ${summary.review_queue.items.length}`,
+    `- Trace backlog: ${summary.review_queue_backlog}`,
+    `- Promotable queue: ${summary.promotable_queue.items.length}`,
+    `- Stale-prone active: ${summary.hygiene.stale_prone_entries_active}`,
+    `- Likely test noise active: ${summary.hygiene.likely_test_entries_active}`,
+    `- Recent entries: ${summary.recent_entries}`,
+    `- Active authors: ${summary.active_authors}`,
+    `- Active scopes: ${summary.active_scopes}`,
+    '',
+    'Operator checklist:',
+    checklistLines,
+    '',
+    'Top review items:',
+    topReview,
+    '',
+    'Top promotable candidates:',
+    topPromotable,
+    '',
+    'Operator observations:',
+    '- Add concrete value signals here.',
+    '- Add false positives, stale-memory incidents, or missing-context failures here.',
+    '- Add cleanup or promotion decisions made during the weekly review here.',
+    '',
+    'Next changes to prioritize:',
+    '-',
+    '-',
+    '-',
+  ].join('\n');
+}
+
 function createMcpServer(): McpServer {
   const mcp = new McpServer({
     name: 'shared-context-layer',
@@ -854,6 +965,24 @@ async function main() {
             const report = await runPilotSummary();
             res.writeHead(report.ok ? 200 : 503, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify(report));
+          } else if (url.pathname === '/api/pilot-checklist') {
+            const report = await runPilotSummary();
+            const checklist = buildPilotChecklist(report);
+            res.writeHead(report.ok ? 200 : 503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: report.ok, generated_at: new Date().toISOString(), items: checklist }));
+          } else if (url.pathname === '/api/pilot-weekly-report') {
+            const week = url.searchParams.get('week') || 'current-week';
+            const scope = url.searchParams.get('scope') || 'shared-context-layer';
+            const report = await runPilotSummary();
+            const content = buildPilotWeeklyReport(report, week, scope);
+            res.writeHead(report.ok ? 200 : 503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: report.ok,
+              week,
+              scope,
+              generated_at: new Date().toISOString(),
+              content,
+            }));
           } else if (url.pathname === '/api/review-queue') {
             const limit = parseInt(url.searchParams.get('limit') || '25', 10);
             const include_stale = url.searchParams.get('include_stale') === 'true';

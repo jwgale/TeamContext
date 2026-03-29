@@ -58,6 +58,8 @@ test('server smoke endpoints are reachable', async () => {
     });
     const reviewQueueResPromise = fetch(`${BASE_URL}/api/review-queue?limit=5&scope=shared-context-layer&exclude_sources=git_commit`);
     const pilotSummaryResPromise = fetch(`${BASE_URL}/api/pilot-summary`);
+    const pilotChecklistResPromise = fetch(`${BASE_URL}/api/pilot-checklist`);
+    const pilotWeeklyReportResPromise = fetch(`${BASE_URL}/api/pilot-weekly-report?week=test-week&scope=shared-context-layer`);
     const reviewActionResPromise = fetch(`${BASE_URL}/api/review-queue/action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -69,7 +71,7 @@ test('server smoke endpoints are reachable', async () => {
       body: JSON.stringify({}),
     });
 
-    const [healthRes, doctorRes, metricsRes, hygieneRes, queryRes, durableQueryRes, resummarizeRes, reviewQueueRes, pilotSummaryRes, reviewActionRes, promoteAdminRes] = await Promise.all([
+    const [healthRes, doctorRes, metricsRes, hygieneRes, queryRes, durableQueryRes, resummarizeRes, reviewQueueRes, pilotSummaryRes, pilotChecklistRes, pilotWeeklyReportRes, reviewActionRes, promoteAdminRes] = await Promise.all([
       fetch(`${BASE_URL}/health`),
       fetch(`${BASE_URL}/api/doctor`),
       fetch(`${BASE_URL}/api/metrics`),
@@ -79,6 +81,8 @@ test('server smoke endpoints are reachable', async () => {
       resummarizeResPromise,
       reviewQueueResPromise,
       pilotSummaryResPromise,
+      pilotChecklistResPromise,
+      pilotWeeklyReportResPromise,
       reviewActionResPromise,
       promoteAdminResPromise,
     ]);
@@ -92,6 +96,8 @@ test('server smoke endpoints are reachable', async () => {
     assert.equal(resummarizeRes.status, 200);
     assert.equal(reviewQueueRes.status, 200);
     assert.equal(pilotSummaryRes.status, 200);
+    assert.equal(pilotChecklistRes.status, 200);
+    assert.equal(pilotWeeklyReportRes.status, 200);
     assert.equal(reviewActionRes.status, 400);
     assert.equal(promoteAdminRes.status, 400);
 
@@ -118,6 +124,16 @@ test('server smoke endpoints are reachable', async () => {
       active_authors: number;
       active_scopes: number;
     };
+    const pilotChecklist = await pilotChecklistRes.json() as {
+      ok: boolean;
+      items: Array<{ id: string; label: string; status: string; detail: string }>;
+    };
+    const pilotWeeklyReport = await pilotWeeklyReportRes.json() as {
+      ok: boolean;
+      week: string;
+      scope: string;
+      content: string;
+    };
     const reviewAction = await reviewActionRes.json() as { error: string };
     const promoteAdmin = await promoteAdminRes.json() as { error: string };
 
@@ -132,6 +148,8 @@ test('server smoke endpoints are reachable', async () => {
     assert.equal(resummarize.ok, true);
     assert.equal(reviewQueue.ok, true);
     assert.equal(pilotSummary.ok, true);
+    assert.equal(pilotChecklist.ok, true);
+    assert.equal(pilotWeeklyReport.ok, true);
     assert.ok(Array.isArray(query.results));
     assert.ok(Array.isArray(query.explain));
     if (query.explain[0]) {
@@ -142,6 +160,10 @@ test('server smoke endpoints are reachable', async () => {
     assert.ok(Array.isArray(resummarize.entries));
     assert.ok(Array.isArray(reviewQueue.items));
     assert.ok(Array.isArray(pilotSummary.review_queue.items));
+    assert.ok(Array.isArray(pilotChecklist.items));
+    assert.equal(pilotWeeklyReport.week, 'test-week');
+    assert.equal(pilotWeeklyReport.scope, 'shared-context-layer');
+    assert.match(pilotWeeklyReport.content, /Pilot weekly report for test-week/);
     assert.ok(typeof pilotSummary.review_queue_backlog === 'number');
     assert.ok(Array.isArray(pilotSummary.promotable_queue.items));
     assert.ok(typeof hygiene.sampled_entries === 'number');
@@ -156,6 +178,10 @@ test('server smoke endpoints are reachable', async () => {
     if (reviewQueue.items[0]) {
       assert.ok(['low', 'medium', 'high'].includes(reviewQueue.items[0].severity || ''));
       assert.ok(typeof reviewQueue.items[0].action_rationale === 'string');
+    }
+    if (pilotChecklist.items[0]) {
+      assert.ok(['pass', 'warn', 'fail'].includes(pilotChecklist.items[0].status));
+      assert.ok(typeof pilotChecklist.items[0].detail === 'string');
     }
     assert.match(reviewAction.error, /target is required/);
     assert.match(promoteAdmin.error, /cids array is required/);
