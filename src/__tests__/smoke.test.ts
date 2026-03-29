@@ -1,0 +1,128 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+
+const PORT = 3112;
+const BASE_URL = `http://127.0.0.1:${PORT}`;
+
+async function waitForHealth(url: string, timeoutMs = 10000): Promise<void> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const response = await fetch(url);
+      if (response.ok) return;
+    } catch {
+      // Server not ready yet.
+    }
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+  throw new Error(`Timed out waiting for ${url}`);
+}
+
+test('server smoke endpoints are reachable', async () => {
+  const child = spawn('node', ['dist/server.js'], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      SCL_PORT: String(PORT),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', chunk => {
+    stdout += String(chunk);
+  });
+  child.stderr.on('data', chunk => {
+    stderr += String(chunk);
+  });
+
+  try {
+    await waitForHealth(`${BASE_URL}/health`);
+
+    const queryResPromise = fetch(`${BASE_URL}/api/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'shared context', limit: 2, explain: true }),
+    });
+    const durableQueryResPromise = fetch(`${BASE_URL}/api/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'shared context', limit: 2, retrieval_mode: 'durable' }),
+    });
+    const resummarizeResPromise = fetch(`${BASE_URL}/api/admin/resummarize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'git_commit', limit: 5 }),
+    });
+    const reviewQueueResPromise = fetch(`${BASE_URL}/api/review-queue?limit=5&scope=shared-context-layer&exclude_sources=git_commit`);
+    const reviewActionResPromise = fetch(`${BASE_URL}/api/review-queue/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+
+    const [healthRes, doctorRes, metricsRes, hygieneRes, queryRes, durableQueryRes, resummarizeRes, reviewQueueRes, reviewActionRes] = await Promise.all([
+      fetch(`${BASE_URL}/health`),
+      fetch(`${BASE_URL}/api/doctor`),
+      fetch(`${BASE_URL}/api/metrics`),
+      fetch(`${BASE_URL}/api/hygiene`),
+      queryResPromise,
+      durableQueryResPromise,
+      resummarizeResPromise,
+      reviewQueueResPromise,
+      reviewActionResPromise,
+    ]);
+
+    assert.equal(healthRes.status, 200);
+    assert.equal(doctorRes.status, 200);
+    assert.equal(metricsRes.status, 200);
+    assert.equal(hygieneRes.status, 200);
+    assert.equal(queryRes.status, 200);
+    assert.equal(durableQueryRes.status, 200);
+    assert.equal(resummarizeRes.status, 200);
+    assert.equal(reviewQueueRes.status, 200);
+    assert.equal(reviewActionRes.status, 400);
+
+    const health = await healthRes.json() as { status: string; version: string };
+    const doctor = await doctorRes.json() as { ok: boolean; checks: { db: { ok: boolean }; ollama: { ok: boolean } } };
+    const metrics = await metricsRes.json() as { ok: boolean; counters: Record<string, number> };
+    const hygiene = await hygieneRes.json() as { ok: boolean; sampled_entries: number };
+    const query = await queryRes.json() as { ok: boolean; results: unknown[]; explain: unknown[] };
+    const durableQuery = await durableQueryRes.json() as { ok: boolean; results: unknown[] };
+    const resummarize = await resummarizeRes.json() as { ok: boolean; scanned: number; entries: unknown[] };
+    const reviewQueue = await reviewQueueRes.json() as { ok: boolean; scanned: number; items: Array<{ severity?: string; action_rationale?: string }> };
+    const reviewAction = await reviewActionRes.json() as { error: string };
+
+    assert.equal(health.status, 'ok');
+    assert.equal(doctor.ok, true);
+    assert.equal(doctor.checks.db.ok, true);
+    assert.equal(doctor.checks.ollama.ok, true);
+    assert.equal(metrics.ok, true);
+    assert.equal(hygiene.ok, true);
+    assert.equal(query.ok, true);
+    assert.equal(durableQuery.ok, true);
+    assert.equal(resummarize.ok, true);
+    assert.equal(reviewQueue.ok, true);
+    assert.ok(Array.isArray(query.results));
+    assert.ok(Array.isArray(query.explain));
+    assert.ok(Array.isArray(durableQuery.results));
+    assert.ok(Array.isArray(resummarize.entries));
+    assert.ok(Array.isArray(reviewQueue.items));
+    assert.ok(typeof hygiene.sampled_entries === 'number');
+    assert.ok(typeof metrics.counters.doctor_checks === 'number');
+    assert.ok(typeof reviewQueue.scanned === 'number');
+    if (reviewQueue.items[0]) {
+      assert.ok(['low', 'medium', 'high'].includes(reviewQueue.items[0].severity || ''));
+      assert.ok(typeof reviewQueue.items[0].action_rationale === 'string');
+    }
+    assert.match(reviewAction.error, /target is required/);
+  } finally {
+    child.kill('SIGINT');
+    await new Promise(resolve => child.once('exit', resolve));
+    if (child.exitCode && child.exitCode !== 0) {
+      throw new Error(`Smoke server exited with code ${child.exitCode}\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`);
+    }
+  }
+});

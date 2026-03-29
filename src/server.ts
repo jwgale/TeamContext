@@ -7,10 +7,11 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createServer, IncomingMessage, ServerResponse } from 'http';
 import { z } from 'zod';
-import { initSchema } from './db.js';
+import { getDb, initSchema } from './db.js';
 import {
   recordContext,
   queryContext,
+  queryContextDetailed,
   getStatus,
   initSession,
   updateContext,
@@ -19,6 +20,8 @@ import {
   scanConflicts,
   getRecentEntries,
   getVotingSignals,
+  getReviewQueue,
+  resummarizeEntries,
   loadAliases,
   addAlias,
   removeAlias,
@@ -30,9 +33,110 @@ import {
   type AccessLevel,
   type UpdateAction,
 } from './engine.js';
+import { getMetricsSnapshot, incrementCounter, logError, logInfo } from './telemetry.js';
 
 const PORT = parseInt(process.env.SCL_PORT || '3100', 10);
 const HOST = process.env.SCL_HOST || '0.0.0.0';
+const OLLAMA_URL = process.env.OLLAMA_URL || 'http://127.0.0.1:11434';
+
+function validateStartupConfig(): void {
+  const requiredUrls = [
+    process.env.SURREAL_URL || 'http://127.0.0.1:8000',
+    OLLAMA_URL,
+  ];
+
+  for (const rawUrl of requiredUrls) {
+    try {
+      new URL(rawUrl);
+    } catch {
+      throw new Error(`Invalid URL in configuration: ${rawUrl}`);
+    }
+  }
+
+  if (!Number.isInteger(PORT) || PORT <= 0 || PORT > 65535) {
+    throw new Error(`Invalid SCL_PORT: ${process.env.SCL_PORT || '3100'}`);
+  }
+}
+
+async function runDoctor(): Promise<{
+  ok: boolean;
+  version: string;
+  checks: {
+    db: { ok: boolean; message?: string };
+    ollama: { ok: boolean; message?: string };
+  };
+  metrics: ReturnType<typeof getMetricsSnapshot>;
+}> {
+  incrementCounter('doctor_checks');
+
+  const checks = {
+    db: { ok: false, message: '' },
+    ollama: { ok: false, message: '' },
+  };
+
+  try {
+    const db = await getDb();
+    await db.query('RETURN 1');
+    checks.db.ok = true;
+    checks.db.message = 'ok';
+  } catch (err) {
+    checks.db.message = (err as Error).message;
+  }
+
+  try {
+    const response = await fetch(`${OLLAMA_URL}/api/tags`);
+    if (!response.ok) {
+      checks.ollama.message = `HTTP ${response.status}`;
+    } else {
+      checks.ollama.ok = true;
+      checks.ollama.message = 'ok';
+    }
+  } catch (err) {
+    checks.ollama.message = (err as Error).message;
+  }
+
+  return {
+    ok: checks.db.ok && checks.ollama.ok,
+    version: '0.2.0',
+    checks,
+    metrics: getMetricsSnapshot(),
+  };
+}
+
+async function runHygieneReport(): Promise<{
+  ok: boolean;
+  sampled_entries: number;
+  stale_entries: number;
+  missing_embeddings: number;
+  likely_test_entries_total: number;
+  likely_test_entries_active: number;
+  likely_test_entries_stale: number;
+  observation_entries: number;
+  likely_test_cids_active: string[];
+  likely_test_cids_stale: string[];
+}> {
+  const entries = await getRecentEntries({ limit: 500, include_stale: true });
+  const testLikePattern = /(^test[-_:])|\b(test data|demo|sample|dummy|placeholder|fixture)\b/i;
+  const likelyTestEntries = entries.filter(entry =>
+    testLikePattern.test(entry.summary || '') ||
+    testLikePattern.test(entry.content || '')
+  );
+  const likelyTestActive = likelyTestEntries.filter(entry => entry.trust !== 'stale');
+  const likelyTestStale = likelyTestEntries.filter(entry => entry.trust === 'stale');
+
+  return {
+    ok: true,
+    sampled_entries: entries.length,
+    stale_entries: entries.filter(entry => entry.trust === 'stale').length,
+    missing_embeddings: entries.filter(entry => !entry.embedding || entry.embedding.length === 0).length,
+    likely_test_entries_total: likelyTestEntries.length,
+    likely_test_entries_active: likelyTestActive.length,
+    likely_test_entries_stale: likelyTestStale.length,
+    observation_entries: entries.filter(entry => entry.scope.includes('observations')).length,
+    likely_test_cids_active: likelyTestActive.slice(0, 20).map(entry => entry.cid),
+    likely_test_cids_stale: likelyTestStale.slice(0, 20).map(entry => entry.cid),
+  };
+}
 
 function createMcpServer(): McpServer {
   const mcp = new McpServer({
@@ -125,17 +229,29 @@ function createMcpServer(): McpServer {
         .describe('Only entries after this ISO datetime'),
       limit: z.number().optional()
         .describe('Max results (default: 10)'),
+      sources: z.array(z.enum(['agent_session', 'git_commit', 'pr_description', 'manual', 'artifact_file'])).optional()
+        .describe('Only include results from these source types'),
+      exclude_sources: z.array(z.enum(['agent_session', 'git_commit', 'pr_description', 'manual', 'artifact_file'])).optional()
+        .describe('Exclude results from these source types'),
+      retrieval_mode: z.enum(['balanced', 'durable', 'full']).optional()
+        .describe('balanced keeps current behavior, durable hides low-value commit artifacts by default, full keeps every source class in play'),
+      explain: z.boolean().optional()
+        .describe('Include ranking metadata that explains why each result matched'),
     },
     async (params) => {
       try {
-        const results = await queryContext({
+        const detailed = await queryContextDetailed({
           query: params.query,
           tiers: params.tiers as Tier[] | undefined,
           trust_min: params.trust_min as Trust | undefined,
           scope: params.scope,
           since: params.since,
           limit: params.limit,
+          sources: params.sources as Source[] | undefined,
+          exclude_sources: params.exclude_sources as Source[] | undefined,
+          retrieval_mode: params.retrieval_mode,
         });
+        const results = detailed.map(result => result.node);
 
         if (results.length === 0) {
           return {
@@ -146,12 +262,17 @@ function createMcpServer(): McpServer {
           };
         }
 
-        const formatted = results.map((r, i) => {
+        const formatted = detailed.map((result, i) => {
+          const r = result.node;
+          const why = params.explain
+            ? `\n**Why:** ${result.ranking_mode} rank | score ${result.score.toFixed(3)} | semantic ${result.semantic_score?.toFixed(3) ?? 'n/a'} | lexical ${result.lexical_score} | quality ${result.quality_score.toFixed(3)}${result.matched_scope.length > 0 ? ` | matched scope: ${result.matched_scope.join(', ')}` : ''}${result.quality_reasons.length > 0 ? ` | boosts: ${result.quality_reasons.join(', ')}` : ''}\n**Trust:** ${result.trust_rationale}\n**Source:** ${result.source_rationale}`
+            : '';
+
           return `### ${i + 1}. [${r.tier}/${r.trust}] ${r.summary}
 **Kind:** ${r.kind} | **Scope:** ${(r.scope || []).join(', ') || 'none'} | **Author:** ${r.author}
 **CID:** ${r.cid} | **Recorded:** ${r.occurred_at}
 
-${r.content}`;
+${r.content}${why}`;
         }).join('\n\n---\n\n');
 
         return {
@@ -462,6 +583,8 @@ ${r.content}`;
 
 // --- HTTP Server with Streamable HTTP Transport ---
 async function main() {
+  validateStartupConfig();
+
   // Initialize SurrealDB schema
   await initSchema();
 
@@ -532,14 +655,78 @@ async function main() {
               warnings: result.warnings || [],
             }));
           } else if (req.url === '/api/query') {
-            const results = await queryContext(payload);
+            const detailed = await queryContextDetailed(payload);
+            const results = detailed.map(result => result.node);
             res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: true, results }));
+            res.end(JSON.stringify({ ok: true, results, explain: detailed }));
           } else if (req.url === '/api/aliases') {
             // Add alias: { alias, canonical, source? }
             await addAlias(payload.alias, payload.canonical, payload.source || 'manual');
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: true }));
+          } else if (req.url === '/api/admin/stale') {
+            const cids = Array.isArray(payload.cids) ? payload.cids.filter((cid: unknown) => typeof cid === 'string') : [];
+            const author = typeof payload.author === 'string' && payload.author.trim() ? payload.author : 'unknown';
+            const reason = typeof payload.reason === 'string' ? payload.reason : 'bulk stale';
+
+            if (cids.length === 0) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'cids array is required' }));
+              return;
+            }
+
+            const results = [];
+            for (const cid of cids) {
+              results.push({
+                cid,
+                ...(await updateContext({ target: cid, action: 'stale', reason, author })),
+              });
+            }
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              updated: results.filter((r: { success: boolean }) => r.success).length,
+              results,
+            }));
+          } else if (req.url === '/api/admin/resummarize') {
+            const source = typeof payload.source === 'string' ? payload.source as Source : undefined;
+            const limit = typeof payload.limit === 'number' ? payload.limit : undefined;
+            const include_stale = payload.include_stale === true;
+            const apply = payload.apply === true;
+
+            const result = await resummarizeEntries({ source, limit, include_stale, apply });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, ...result }));
+          } else if (req.url === '/api/review-queue/action') {
+            const target = typeof payload.target === 'string' ? payload.target.trim() : '';
+            const action = typeof payload.action === 'string' ? payload.action.trim() : '';
+            const author = typeof payload.author === 'string' && payload.author.trim() ? payload.author.trim() : 'unknown';
+            const reason = typeof payload.reason === 'string' ? payload.reason : undefined;
+            const superseded_by = typeof payload.superseded_by === 'string' ? payload.superseded_by : undefined;
+
+            if (!target) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'target is required' }));
+              return;
+            }
+
+            if (!['promote', 'stale', 'supersede', 'demote', 'expire'].includes(action)) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'action must be one of promote, stale, supersede, demote, expire' }));
+              return;
+            }
+
+            const result = await updateContext({
+              target,
+              action: action as 'promote' | 'stale' | 'supersede' | 'demote' | 'expire',
+              author,
+              reason,
+              superseded_by,
+            });
+
+            res.writeHead(result.success ? 200 : 400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: result.success, ...result }));
           } else {
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Unknown API endpoint' }));
@@ -578,6 +765,26 @@ async function main() {
             const signals = await getVotingSignals({ limit, scope });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: true, signals }));
+          } else if (url.pathname === '/api/metrics') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, ...getMetricsSnapshot() }));
+          } else if (url.pathname === '/api/doctor') {
+            const report = await runDoctor();
+            res.writeHead(report.ok ? 200 : 503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(report));
+          } else if (url.pathname === '/api/hygiene') {
+            const report = await runHygieneReport();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(report));
+          } else if (url.pathname === '/api/review-queue') {
+            const limit = parseInt(url.searchParams.get('limit') || '25', 10);
+            const include_stale = url.searchParams.get('include_stale') === 'true';
+            const scope = url.searchParams.get('scope')?.split(',').filter(Boolean);
+            const sources = url.searchParams.get('sources')?.split(',').filter(Boolean) as Source[] | undefined;
+            const exclude_sources = url.searchParams.get('exclude_sources')?.split(',').filter(Boolean) as Source[] | undefined;
+            const report = await getReviewQueue({ limit, include_stale, scope, sources, exclude_sources });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(report));
           } else {
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Unknown API endpoint' }));
@@ -609,6 +816,7 @@ async function main() {
         res.end(JSON.stringify({ error: 'Method not allowed' }));
         return;
       } catch (err) {
+        logError('server.api_error', { url: req.url, method: req.method, message: (err as Error).message });
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: (err as Error).message }));
         return;
@@ -667,20 +875,23 @@ async function main() {
   });
 
   httpServer.listen(PORT, HOST, () => {
-    console.log(`\n🧠 Shared Context Layer MCP Server v0.2.0`);
-    console.log(`   Listening on http://${HOST}:${PORT}`);
-    console.log(`   MCP endpoint: http://${HOST}:${PORT}/mcp`);
-    console.log(`   REST API:     http://${HOST}:${PORT}/api/record, /api/query`);
-    console.log(`   Health check: http://${HOST}:${PORT}/health`);
-    console.log(`\n   Tools: context_record, context_query, context_status, context_init, context_update, context_conflicts`);
-    console.log(`   Conflict threshold: 0.80 | Duplicate threshold: 0.95`);
-    console.log(`   SurrealDB: ${process.env.SURREAL_URL || 'http://127.0.0.1:8000'}`);
-    console.log(`   Ollama: ${process.env.OLLAMA_URL || 'http://127.0.0.1:11434'}`);
+    logInfo('server.started', {
+      version: '0.2.0',
+      host: HOST,
+      port: PORT,
+      mcp_endpoint: `http://${HOST}:${PORT}/mcp`,
+      rest_base: `http://${HOST}:${PORT}/api`,
+      health: `http://${HOST}:${PORT}/health`,
+      conflict_threshold: 0.88,
+      duplicate_threshold: 0.95,
+      surrealdb: process.env.SURREAL_URL || 'http://127.0.0.1:8000',
+      ollama: OLLAMA_URL,
+    });
   });
 
   // Graceful shutdown
   process.on('SIGINT', () => {
-    console.log('\nShutting down...');
+    logInfo('server.shutting_down');
     for (const transport of transports.values()) {
       transport.close?.();
     }
@@ -690,6 +901,6 @@ async function main() {
 }
 
 main().catch(err => {
-  console.error('Failed to start SCL server:', err);
+  logError('server.start_failed', { message: err instanceof Error ? err.message : String(err) });
   process.exit(1);
 });

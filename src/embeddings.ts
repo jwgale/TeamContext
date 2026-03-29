@@ -1,3 +1,5 @@
+import { incrementCounter, logWarn } from './telemetry.js';
+
 // Local embedding generation via Ollama + mxbai-embed-large
 
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://127.0.0.1:11434';
@@ -32,9 +34,12 @@ export async function generateEmbedding(text: string): Promise<number[]> {
 
     return data.embeddings[0];
   } catch (err) {
+    incrementCounter('embedding_failures');
     if ((err as Error).name === 'AbortError') {
+      logWarn('embedding.timeout', { timeout_ms: EMBED_TIMEOUT_MS, url: OLLAMA_URL, model: EMBED_MODEL });
       throw new Error(`Embedding generation timed out after ${EMBED_TIMEOUT_MS}ms`);
     }
+    logWarn('embedding.failed', { message: (err as Error).message, url: OLLAMA_URL, model: EMBED_MODEL });
     throw err;
   } finally {
     clearTimeout(timeout);

@@ -3,6 +3,7 @@ import { createHash } from 'crypto';
 import { getDb } from './db.js';
 import { generateEmbedding, cosineSimilarity } from './embeddings.js';
 import { DateTime } from 'surrealdb';
+import { incrementCounter, logWarn } from './telemetry.js';
 
 // Types matching SPEC-v1.md
 export type Tier = 'L0' | 'L1' | 'L2' | 'L3';
@@ -20,6 +21,22 @@ export type UpdateAction = 'promote' | 'demote' | 'stale' | 'supersede' | 'expir
 const CONFLICT_THRESHOLD = 0.88;
 // Entries above this threshold with compatible content are likely duplicates
 const DUPLICATE_THRESHOLD = 0.95;
+
+let getDbImpl = getDb;
+let generateEmbeddingImpl = generateEmbedding;
+
+export function __setEngineTestDeps(deps: {
+  getDb?: typeof getDb;
+  generateEmbedding?: typeof generateEmbedding;
+}): void {
+  if (deps.getDb) getDbImpl = deps.getDb;
+  if (deps.generateEmbedding) generateEmbeddingImpl = deps.generateEmbedding;
+}
+
+export function __resetEngineTestDeps(): void {
+  getDbImpl = getDb;
+  generateEmbeddingImpl = generateEmbedding;
+}
 
 export interface ContextNodeInput {
   content: string;
@@ -57,6 +74,28 @@ export interface ConflictPair {
   similarity: number;
 }
 
+export interface QueryMatch {
+  node: ContextNode;
+  score: number;
+  ranking_mode: 'semantic' | 'lexical';
+  semantic_score: number | null;
+  lexical_score: number;
+  quality_score: number;
+  quality_reasons: string[];
+  trust_rationale: string;
+  source_rationale: string;
+  matched_scope: string[];
+}
+
+export interface ReviewQueueItem {
+  node: ContextNode;
+  priority: number;
+  severity: 'low' | 'medium' | 'high';
+  reasons: string[];
+  recommended_action: 'review' | 'promote' | 'stale';
+  action_rationale: string;
+}
+
 // --- Scope normalization (DB-backed with in-memory cache) ---
 
 // Seed aliases — loaded into DB on first run, then DB is authoritative
@@ -90,8 +129,45 @@ let aliasCacheLoaded = false;
 // Minimum co-occurrences before auto-learning an alias
 const COOCCURRENCE_THRESHOLD = 3;
 
+const AUTO_ALIAS_STOPWORDS = new Set(['service', 'svc', 'module', 'system', 'api']);
+
+function normalizeAliasToken(token: string): string {
+  const trimmed = token.trim().toLowerCase();
+  if (trimmed.endsWith('s') && trimmed.length > 3) {
+    return trimmed.slice(0, -1);
+  }
+  return trimmed;
+}
+
+function aliasTokens(value: string): string[] {
+  return value
+    .split(/[^a-z0-9]+/i)
+    .map(normalizeAliasToken)
+    .filter(token => token.length > 0 && !AUTO_ALIAS_STOPWORDS.has(token));
+}
+
+function shouldAutoLearnAlias(a: string, b: string): boolean {
+  const normalizedA = a.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const normalizedB = b.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  if (!normalizedA || !normalizedB) return false;
+  if (normalizedA === normalizedB) return true;
+  if (normalizedA.includes(normalizedB) || normalizedB.includes(normalizedA)) return true;
+
+  const tokensA = aliasTokens(a);
+  const tokensB = aliasTokens(b);
+  if (tokensA.length === 0 || tokensB.length === 0) return false;
+
+  const setA = new Set(tokensA);
+  const setB = new Set(tokensB);
+  const aContainsB = tokensB.every(token => setA.has(token));
+  const bContainsA = tokensA.every(token => setB.has(token));
+
+  return aContainsB || bContainsA;
+}
+
 export async function loadAliases(): Promise<void> {
-  const db = await getDb();
+  const db = await getDbImpl();
 
   // Seed on first run: if table is empty, populate from SEED_ALIASES
   const [existing] = await db.query<[any[]]>(`SELECT count() AS c FROM scope_alias GROUP ALL`);
@@ -128,7 +204,7 @@ function getAliasMap(): Record<string, string> {
 }
 
 export async function addAlias(alias: string, canonical: string, source: 'manual' | 'learned' = 'manual', confidence = 1.0): Promise<void> {
-  const db = await getDb();
+  const db = await getDbImpl();
   const lower = alias.toLowerCase().trim();
   const canon = canonical.toLowerCase().trim();
 
@@ -155,7 +231,7 @@ export async function addAlias(alias: string, canonical: string, source: 'manual
 }
 
 export async function removeAlias(alias: string): Promise<boolean> {
-  const db = await getDb();
+  const db = await getDbImpl();
   const lower = alias.toLowerCase().trim();
   await db.query(`DELETE FROM scope_alias WHERE alias = $alias`, { alias: lower });
   delete aliasCache[lower];
@@ -163,7 +239,7 @@ export async function removeAlias(alias: string): Promise<boolean> {
 }
 
 export async function listAliases(): Promise<Array<{ alias: string; canonical: string; source: string; confidence: number; usage_count: number }>> {
-  const db = await getDb();
+  const db = await getDbImpl();
   const [rows] = await db.query<[any[]]>(`SELECT alias, canonical, source, confidence, usage_count FROM scope_alias ORDER BY canonical, alias`);
   return rows || [];
 }
@@ -171,7 +247,7 @@ export async function listAliases(): Promise<Array<{ alias: string; canonical: s
 // Track co-occurrence of scopes and learn aliases when threshold is met
 async function trackCooccurrence(scopes: string[]): Promise<void> {
   if (scopes.length < 2) return;
-  const db = await getDb();
+  const db = await getDbImpl();
   const now = new DateTime(new Date().toISOString());
 
   // Track all pairs
@@ -192,13 +268,13 @@ async function trackCooccurrence(scopes: string[]): Promise<void> {
         );
 
         // If threshold met and no alias exists, learn one
-        // The shorter term becomes canonical, longer becomes alias
+        // Only auto-learn morphological variants, not arbitrary co-occurrence pairs.
         if (newCount >= COOCCURRENCE_THRESHOLD) {
           const aliases = getAliasMap();
-          if (!aliases[a] && !aliases[b] && a !== b) {
+          if (!aliases[a] && !aliases[b] && a !== b && shouldAutoLearnAlias(a, b)) {
             const [canonical, alias] = a.length <= b.length ? [a, b] : [b, a];
             await addAlias(alias, canonical, 'learned', 0.7);
-            console.log(`Learned alias: "${alias}" → "${canonical}" (${newCount} co-occurrences)`);
+            logWarn('scope_alias.learned', { alias, canonical, cooccurrences: newCount });
           }
         }
       } else {
@@ -213,7 +289,7 @@ async function trackCooccurrence(scopes: string[]): Promise<void> {
 
 // Increment usage count for matched aliases
 async function bumpAliasUsage(scopes: string[]): Promise<void> {
-  const db = await getDb();
+  const db = await getDbImpl();
   const aliases = getAliasMap();
   for (const tag of scopes) {
     const lower = tag.toLowerCase().trim();
@@ -288,15 +364,232 @@ function computeCid(content: string, author: string, timestamp: string): string 
   return hash.digest('hex').substring(0, 16);
 }
 
-// Generate a one-line summary (simple heuristic — first sentence or truncated)
-function generateSummary(content: string): string {
-  const firstSentence = content.split(/[.!?\n]/)[0].trim();
-  if (firstSentence.length <= 120) return firstSentence;
-  return firstSentence.substring(0, 117) + '...';
+function normalizeWhitespace(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function stripCommitPrefix(line: string): string {
+  return line.replace(/^\[[^\]]+@[a-f0-9]{6,}\]\s*/i, '').trim();
+}
+
+function isIgnoredSummaryLine(line: string): boolean {
+  return /^(co-authored-by:|files changed:|usage:|# shared context|#\s+\[l\d\/|\[l\d\/)/i.test(line);
+}
+
+function isMeaningfulCommitTitle(line: string): boolean {
+  if (!line || line.length < 12) return false;
+  if (isIgnoredSummaryLine(line)) return false;
+  if (/^(add|fix|update|change|refactor|cleanup|wip)$/i.test(line)) return false;
+  return true;
+}
+
+function truncateSummary(text: string, maxLength = 140): string {
+  if (text.length <= maxLength) return text;
+  return `${text.slice(0, maxLength - 3).trimEnd()}...`;
+}
+
+function summaryCandidates(content: string, source?: Source): string[] {
+  const normalized = content
+    .split('\n')
+    .map(line => {
+      const cleaned = normalizeWhitespace(line.replace(/^[-*#>\d.)\s]+/, ''));
+      return source === 'git_commit' ? stripCommitPrefix(cleaned) : cleaned;
+    })
+    .filter(line => line.length >= 12 && !isIgnoredSummaryLine(line));
+
+  const sentences = content
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map(part => {
+      const cleaned = normalizeWhitespace(part.replace(/^[-*#>\d.)\s]+/, ''));
+      return source === 'git_commit' ? stripCommitPrefix(cleaned) : cleaned;
+    })
+    .filter(part => part.length >= 12 && !isIgnoredSummaryLine(part));
+
+  return Array.from(new Set([...normalized, ...sentences])).slice(0, 12);
+}
+
+function scoreSummaryCandidate(candidate: string): number {
+  const lower = candidate.toLowerCase();
+  let score = 0;
+
+  if (candidate.length >= 40 && candidate.length <= 140) score += 4;
+  else if (candidate.length >= 24 && candidate.length <= 180) score += 2;
+  else score -= 2;
+
+  if (/^(decision|architecture|convention|observation|active work|insight|gotcha):/.test(lower)) {
+    score += 5;
+  }
+
+  if (/\b(should|must|will|use|prefer|avoid|record|fix|support|introduce|replace|improve)\b/.test(lower)) {
+    score += 2;
+  }
+
+  if (/\b(test data|dummy|placeholder|sample)\b/.test(lower)) {
+    score -= 4;
+  }
+
+  if (/^\[[^\]]+@[a-f0-9]{6,}\]/.test(candidate)) {
+    score -= 6;
+  }
+
+  if (/^(co-authored-by:|files changed:|usage:)/i.test(candidate)) {
+    score -= 6;
+  }
+
+  if (/[,:;]/.test(candidate)) score += 1;
+  if (candidate.split(' ').length < 4) score -= 3;
+
+  return score;
+}
+
+// Generate a one-line summary from the most useful sentence/line, not just the first one.
+function generateSummary(content: string, source?: Source): string {
+  if (source === 'git_commit') {
+    const firstLine = content
+      .split('\n')
+      .map(line => stripCommitPrefix(normalizeWhitespace(line)))
+      .find(line => line.length > 0);
+
+    if (firstLine && isMeaningfulCommitTitle(firstLine)) {
+      return truncateSummary(firstLine, 140);
+    }
+  }
+
+  const candidates = summaryCandidates(content, source);
+  if (candidates.length === 0) {
+    return truncateSummary(normalizeWhitespace(content), 140);
+  }
+
+  const best = candidates
+    .map(candidate => ({ candidate, score: scoreSummaryCandidate(candidate) }))
+    .sort((a, b) => b.score - a.score)[0]?.candidate;
+
+  return truncateSummary(best || candidates[0], 140);
+}
+
+export function __summarizeContentForTest(content: string, source?: Source): string {
+  return generateSummary(content, source);
+}
+
+function normalizeText(text: string): string {
+  return text.toLowerCase();
+}
+
+function tokenizeQuery(query: string): string[] {
+  return Array.from(new Set(
+    normalizeText(query)
+      .split(/[^a-z0-9]+/)
+      .map(token => token.trim())
+      .filter(token => token.length >= 2)
+  ));
+}
+
+function lexicalScore(query: string, node: ContextNode): number {
+  const haystacks = [
+    normalizeText(node.summary || ''),
+    normalizeText(node.content || ''),
+    ...(node.scope || []).map(normalizeText),
+  ];
+  const tokens = tokenizeQuery(query);
+
+  if (tokens.length === 0) {
+    const normalizedQuery = normalizeText(query).trim();
+    return normalizedQuery && haystacks.some(text => text.includes(normalizedQuery)) ? 1 : 0;
+  }
+
+  let score = 0;
+  for (const token of tokens) {
+    for (const text of haystacks) {
+      if (text.includes(token)) {
+        score += 1;
+        break;
+      }
+    }
+  }
+  return score;
+}
+
+function trustWeight(trust: Trust): number {
+  switch (trust) {
+    case 'authoritative': return 0.06;
+    case 'consensus': return 0.045;
+    case 'individual': return 0.02;
+    case 'tentative': return 0;
+    case 'stale': return -1;
+  }
+}
+
+function explainTrust(trust: Trust): string {
+  switch (trust) {
+    case 'authoritative': return 'authoritative: canonical team guidance, highest default reliability';
+    case 'consensus': return 'consensus: shared team agreement, usually durable';
+    case 'individual': return 'individual: useful working context, but not team-wide policy';
+    case 'tentative': return 'tentative: exploratory context, verify before relying on it';
+    case 'stale': return 'stale: superseded or no longer reliable';
+  }
+}
+
+function tierWeight(tier: Tier): number {
+  switch (tier) {
+    case 'L0': return 0.03;
+    case 'L1': return 0.02;
+    case 'L2': return 0.01;
+    case 'L3': return 0;
+  }
+}
+
+function sourceWeight(source: Source): number {
+  switch (source) {
+    case 'manual': return 0.02;
+    case 'artifact_file': return 0.015;
+    case 'pr_description': return 0.01;
+    case 'agent_session': return 0.005;
+    case 'git_commit': return -0.03;
+  }
+}
+
+function explainSource(source: Source): string {
+  switch (source) {
+    case 'manual': return 'manual: deliberately captured by a human or operator';
+    case 'artifact_file': return 'artifact_file: sourced from a durable project artifact such as a spec or roadmap';
+    case 'pr_description': return 'pr_description: extracted from change intent, often higher signal than raw commits';
+    case 'agent_session': return 'agent_session: useful session memory, but may reflect local reasoning rather than settled policy';
+    case 'git_commit': return 'git_commit: good implementation trace, but often noisier than durable knowledge artifacts';
+  }
+}
+
+function qualitySignals(node: ContextNode, matchedScope: string[]): { score: number; reasons: string[] } {
+  const reasons: string[] = [];
+  let score = 0;
+
+  const trustBoost = trustWeight(node.trust);
+  if (trustBoost !== 0) {
+    score += trustBoost;
+    reasons.push(`trust:${node.trust}${trustBoost > 0 ? '+' : ''}${trustBoost.toFixed(3)}`);
+  }
+
+  const tierBoost = tierWeight(node.tier);
+  if (tierBoost !== 0) {
+    score += tierBoost;
+    reasons.push(`tier:${node.tier}+${tierBoost.toFixed(3)}`);
+  }
+
+  const sourceBoost = sourceWeight(node.source);
+  if (sourceBoost !== 0) {
+    score += sourceBoost;
+    reasons.push(`source:${node.source}${sourceBoost > 0 ? '+' : ''}${sourceBoost.toFixed(3)}`);
+  }
+
+  if (matchedScope.length > 0) {
+    const scopeBoost = Math.min(0.04, matchedScope.length * 0.02);
+    score += scopeBoost;
+    reasons.push(`scope:+${scopeBoost.toFixed(3)}`);
+  }
+
+  return { score, reasons };
 }
 
 export async function recordContext(input: ContextNodeInput): Promise<{ cid: string; conflicts: ConflictPair[]; warnings: string[] }> {
-  const db = await getDb();
   const now = new Date().toISOString();
   const warnings: string[] = [];
 
@@ -311,10 +604,13 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
     throw new Error('Content exceeds maximum length of 50,000 characters');
   }
 
+  const db = await getDbImpl();
+
   const tier = input.tier || inferTier(input.kind);
   const trust = inferTrust(tier);
   const cid = computeCid(input.content, input.author, now);
-  const summary = generateSummary(input.content);
+  const resolvedSource = input.source || 'agent_session';
+  const summary = generateSummary(input.content, resolvedSource);
   const normalizedScope = normalizeScope(input.scope || []);
 
   // --- L0 scope uniqueness enforcement ---
@@ -342,7 +638,7 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
   // --- Embedding generation with fallback ---
   let embedding: number[];
   try {
-    embedding = await generateEmbedding(input.content);
+    embedding = await generateEmbeddingImpl(input.content);
   } catch (err) {
     warnings.push(`Embedding generation failed: ${(err as Error).message}. Node recorded without embedding.`);
     embedding = [];
@@ -373,13 +669,14 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
       trust,
       kind: input.kind,
       author: input.author,
-      source: input.source || 'agent_session',
+      source: resolvedSource,
       occurred_at: new DateTime(now),
       ingested_at: new DateTime(now),
       scope: normalizedScope,
       access_level: input.access || 'internal',
     }
   );
+  incrementCounter('records_created');
 
   const nodeId = (created as any)?.[0]?.id;
 
@@ -467,7 +764,7 @@ async function detectConflicts(
   kind: Kind,
   source?: Source,
 ): Promise<ConflictPair[]> {
-  const db = await getDb();
+  const db = await getDbImpl();
   const conflicts: ConflictPair[] = [];
 
   // Find nodes in overlapping scopes (exclude the node we just created)
@@ -519,6 +816,7 @@ async function detectConflicts(
         node_b: candidate,
         similarity,
       });
+      incrementCounter('conflicts_detected');
 
       // Create conflicts_with edge
       if (newNodeId && (candidate as any).id) {
@@ -539,19 +837,28 @@ async function detectConflicts(
   return conflicts;
 }
 
-export async function queryContext(opts: {
+export async function queryContextDetailed(opts: {
   query: string;
   tiers?: Tier[];
   trust_min?: Trust;
   scope?: string[];
   since?: string;
   limit?: number;
-}): Promise<ContextNode[]> {
-  const db = await getDb();
+  sources?: Source[];
+  exclude_sources?: Source[];
+  retrieval_mode?: 'balanced' | 'durable' | 'full';
+}): Promise<QueryMatch[]> {
+  const db = await getDbImpl();
   const startTime = Date.now();
+  incrementCounter('queries_executed');
 
   // Generate embedding for the query
-  const queryEmbedding = await generateEmbedding(opts.query);
+  let queryEmbedding: number[] = [];
+  try {
+    queryEmbedding = await generateEmbeddingImpl(opts.query);
+  } catch (err) {
+    logWarn('query.embedding_fallback', { query: opts.query, message: (err as Error).message });
+  }
 
   // Build filter conditions
   const conditions: string[] = ["trust != 'stale'"];
@@ -574,6 +881,22 @@ export async function queryContext(opts: {
     params.since = new DateTime(opts.since);
   }
 
+  const retrievalMode = opts.retrieval_mode || 'balanced';
+  if (retrievalMode === 'durable' && !opts.sources && !opts.exclude_sources) {
+    conditions.push('source NOT IN $excluded_sources');
+    params.excluded_sources = ['git_commit'];
+  }
+
+  if (opts.sources && opts.sources.length > 0) {
+    conditions.push('source IN $sources');
+    params.sources = opts.sources;
+  }
+
+  if (opts.exclude_sources && opts.exclude_sources.length > 0) {
+    conditions.push('source NOT IN $excluded_sources');
+    params.excluded_sources = opts.exclude_sources;
+  }
+
   const trustOrder: Trust[] = ['authoritative', 'consensus', 'individual', 'tentative', 'stale'];
   if (opts.trust_min) {
     const minIndex = trustOrder.indexOf(opts.trust_min);
@@ -592,13 +915,41 @@ export async function queryContext(opts: {
 
   if (!results || results.length === 0) return [];
 
-  // Rank by cosine similarity to query
+  const useSemanticRanking = queryEmbedding.length > 0;
+
+  // Rank semantically when embeddings are available, otherwise degrade to lexical matching.
+  const scopedQuery = opts.scope && opts.scope.length > 0 ? new Set(expandScopeForQuery(opts.scope)) : null;
+
   const scored = results
-    .filter(r => r.embedding && r.embedding.length > 0)
-    .map(r => ({
-      node: r,
-      score: cosineSimilarity(queryEmbedding, r.embedding),
-    }))
+    .map(r => {
+      const semanticScore = useSemanticRanking && r.embedding && r.embedding.length > 0
+        ? cosineSimilarity(queryEmbedding, r.embedding)
+        : -1;
+      const lexical = lexicalScore(opts.query, r);
+      const matchedScope = scopedQuery ? (r.scope || []).filter(tag => scopedQuery.has(tag)) : [];
+      const quality = qualitySignals(r, matchedScope);
+      const score = semanticScore >= 0
+        ? semanticScore + (lexical * 0.01) + quality.score
+        : lexical + quality.score;
+      return {
+        node: r,
+        score,
+        ranking_mode: semanticScore >= 0 ? 'semantic' as const : 'lexical' as const,
+        semantic_score: semanticScore >= 0 ? semanticScore : null,
+        lexical_score: lexical,
+        quality_score: quality.score,
+        quality_reasons: quality.reasons,
+        trust_rationale: explainTrust(r.trust),
+        source_rationale: explainSource(r.source),
+        matched_scope: matchedScope,
+      };
+    })
+    .filter(item => {
+      if (!useSemanticRanking) {
+        return item.lexical_score > 0;
+      }
+      return item.score > 0;
+    })
     .sort((a, b) => b.score - a.score)
     .slice(0, limit);
 
@@ -621,7 +972,22 @@ export async function queryContext(opts: {
     }
   );
 
-  return scored.map(s => s.node);
+  return scored;
+}
+
+export async function queryContext(opts: {
+  query: string;
+  tiers?: Tier[];
+  trust_min?: Trust;
+  scope?: string[];
+  since?: string;
+  limit?: number;
+  sources?: Source[];
+  exclude_sources?: Source[];
+  retrieval_mode?: 'balanced' | 'durable' | 'full';
+}): Promise<ContextNode[]> {
+  const results = await queryContextDetailed(opts);
+  return results.map(result => result.node);
 }
 
 export async function updateContext(opts: {
@@ -632,7 +998,8 @@ export async function updateContext(opts: {
   superseded_by?: string;
   author: string;
 }): Promise<{ success: boolean; message: string }> {
-  const db = await getDb();
+  const db = await getDbImpl();
+  incrementCounter('context_updates');
 
   // Find the target node
   const [targets] = await db.query<[ContextNode[]]>(
@@ -744,7 +1111,7 @@ export async function getConflicts(opts?: {
     detected_at: string;
   }>;
 }> {
-  const db = await getDb();
+  const db = await getDbImpl();
 
   // Query conflict edges with full node data
   const [edges] = await db.query<[any[]]>(
@@ -818,7 +1185,7 @@ export async function getConflicts(opts?: {
 const SCAN_LIMIT = 500;
 
 export async function scanConflicts(): Promise<{ found: number; pairs: ConflictPair[]; scanned: number }> {
-  const db = await getDb();
+  const db = await getDbImpl();
   const pairs: ConflictPair[] = [];
 
   const [nodes] = await db.query<[ContextNode[]]>(
@@ -876,7 +1243,7 @@ export async function resolveConflict(opts: {
   reason?: string;
   author: string;
 }): Promise<{ success: boolean; message: string }> {
-  const db = await getDb();
+  const db = await getDbImpl();
 
   // Validate: keep and discard can't be the same
   if (opts.keep === opts.discard) {
@@ -898,8 +1265,6 @@ export async function resolveConflict(opts: {
     return { success: true, message: `${opts.discard} is already stale — conflict may have been resolved by another agent` };
   }
 
-  await db.query(`UPDATE $id SET trust = 'stale'`, { id: (discarded[0] as any).id });
-
   // Verify the kept node still exists and is active
   const [kept] = await db.query<[ContextNode[]]>(
     `SELECT * FROM context_node WHERE cid = $cid`,
@@ -913,6 +1278,8 @@ export async function resolveConflict(opts: {
   if ((kept[0] as any).trust === 'stale') {
     return { success: false, message: `Kept node ${opts.keep} is already stale — both sides of the conflict are now stale. Review needed.` };
   }
+
+  await db.query(`UPDATE $id SET trust = 'stale'`, { id: (discarded[0] as any).id });
 
   // Promote the kept node if it's low-trust (conflict resolution is a consensus signal)
   const currentTrust = (kept[0] as any).trust;
@@ -931,7 +1298,7 @@ export async function resolveConflict(opts: {
 export async function getStatus(opts?: {
   scope?: string[];
 }): Promise<{ active_work: ContextNode[]; recent_decisions: ContextNode[] }> {
-  const db = await getDb();
+  const db = await getDbImpl();
 
   let scopeFilter = '';
   const params: Record<string, unknown> = {};
@@ -951,7 +1318,7 @@ export async function getStatus(opts?: {
   // Recent L1 decisions (last 24 hours)
   const oneDayAgo = new DateTime(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
   const [recentDecisions] = await db.query<[ContextNode[]]>(
-    `SELECT * FROM context_node WHERE tier = 'L1' AND occurred_at >= $since ${scopeFilter} ORDER BY occurred_at DESC LIMIT 20`,
+    `SELECT * FROM context_node WHERE tier = 'L1' AND trust != 'stale' AND occurred_at >= $since ${scopeFilter} ORDER BY occurred_at DESC LIMIT 20`,
     { ...params, since: oneDayAgo }
   );
 
@@ -972,7 +1339,7 @@ export async function initSession(opts?: {
   active_work: ContextNode[];
   conflicts: ConflictPair[];
 }> {
-  const db = await getDb();
+  const db = await getDbImpl();
 
   let scopeFilter = '';
   const params: Record<string, unknown> = {};
@@ -1044,10 +1411,15 @@ export async function getRecentEntries(opts?: {
   limit?: number;
   scope?: string[];
   kind?: Kind;
+  include_stale?: boolean;
 }): Promise<ContextNode[]> {
-  const db = await getDb();
-  const conditions: string[] = ["trust != 'stale'"];
+  const db = await getDbImpl();
+  const conditions: string[] = [];
   const params: Record<string, unknown> = {};
+
+  if (!opts?.include_stale) {
+    conditions.push("trust != 'stale'");
+  }
 
   if (opts?.scope && opts.scope.length > 0) {
     const expandedScope = expandScopeForQuery(opts.scope);
@@ -1071,6 +1443,184 @@ export async function getRecentEntries(opts?: {
   return results || [];
 }
 
+export async function resummarizeEntries(opts?: {
+  source?: Source;
+  limit?: number;
+  include_stale?: boolean;
+  apply?: boolean;
+}): Promise<{
+  scanned: number;
+  changed: number;
+  updated: number;
+  entries: Array<{ cid: string; source: Source; old_summary: string; new_summary: string }>;
+}> {
+  const db = await getDbImpl();
+  const conditions: string[] = [];
+  const params: Record<string, unknown> = {};
+
+  if (!opts?.include_stale) {
+    conditions.push("trust != 'stale'");
+  }
+
+  if (opts?.source) {
+    conditions.push('source = $source');
+    params.source = opts.source;
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const limit = opts?.limit || 100;
+  const [entries] = await db.query<[ContextNode[]]>(
+    `SELECT * FROM context_node ${whereClause} ORDER BY occurred_at DESC LIMIT ${limit}`,
+    params
+  );
+
+  const changes = (entries || [])
+    .map(entry => {
+      const newSummary = generateSummary(entry.content || '', entry.source);
+      return {
+        cid: entry.cid,
+        source: entry.source,
+        old_summary: entry.summary || '',
+        new_summary: newSummary,
+      };
+    })
+    .filter(change => change.new_summary && change.new_summary !== change.old_summary);
+
+  if (opts?.apply) {
+    for (const change of changes) {
+      await db.query(
+        `UPDATE context_node SET summary = $summary WHERE cid = $cid`,
+        { cid: change.cid, summary: change.new_summary }
+      );
+    }
+  }
+
+  return {
+    scanned: entries?.length || 0,
+    changed: changes.length,
+    updated: opts?.apply ? changes.length : 0,
+    entries: changes,
+  };
+}
+
+function weakSummary(summary: string, source: Source, kind?: Kind): boolean {
+  const normalized = summary.trim();
+  if (source === 'artifact_file' && kind === 'decision' && /^(created|updated|added)\s+[a-z0-9._ -]+$/i.test(normalized) && normalized.length >= 12) {
+    return false;
+  }
+  if (!summary || summary.trim().length < 16) return true;
+  if (source === 'git_commit' && /^\[[^\]]+@[a-f0-9]{6,}\]/i.test(summary)) return true;
+  if (/^(add|fix|update|change|cleanup)$/i.test(summary.trim())) return true;
+  return false;
+}
+
+function reviewSeverity(priority: number): 'low' | 'medium' | 'high' {
+  if (priority >= 45) return 'high';
+  if (priority >= 20) return 'medium';
+  return 'low';
+}
+
+function reviewSignals(node: ContextNode): {
+  priority: number;
+  severity: 'low' | 'medium' | 'high';
+  reasons: string[];
+  recommended_action: 'review' | 'promote' | 'stale';
+  action_rationale: string;
+} | null {
+  const reasons: string[] = [];
+  let priority = 0;
+  const hasEmbedding = !!(node.embedding && node.embedding.length > 0);
+  const hasWeakSummary = weakSummary(node.summary || '', node.source, node.kind);
+
+  if (node.trust === 'tentative') {
+    priority += 40;
+    reasons.push('tentative trust should be reviewed before relying on it broadly');
+  } else if (node.trust === 'individual' && node.kind !== 'active_work') {
+    priority += 20;
+    reasons.push('individual trust indicates local context rather than team-level agreement');
+  }
+
+  if (node.source === 'git_commit') {
+    priority += 15;
+    reasons.push('git commit source is useful trace data but usually needs human curation');
+  } else if (node.source === 'agent_session' && (node.trust === 'tentative' || node.trust === 'individual' || node.kind === 'active_work')) {
+    priority += 10;
+    reasons.push('agent session source may capture local reasoning that is not yet settled');
+  }
+
+  if (!hasEmbedding) {
+    priority += 10;
+    reasons.push('missing embedding reduces retrieval quality and semantic matching');
+  }
+
+  if (hasWeakSummary) {
+    priority += 15;
+    reasons.push('summary quality is weak and may hide the real meaning of the entry');
+  }
+
+  if (priority === 0) return null;
+
+  const recommended_action = (node.source === 'git_commit' || node.source === 'agent_session') && hasWeakSummary && !hasEmbedding
+    ? 'stale'
+    : node.trust === 'individual' && node.kind !== 'active_work'
+      ? 'promote'
+      : 'review';
+
+  const action_rationale = recommended_action === 'promote'
+    ? 'individual context appears strong enough for team-level validation or promotion'
+    : recommended_action === 'stale'
+      ? 'entry looks low-value enough to retire from active retrieval'
+      : 'entry needs human review before it should be trusted or relied on broadly';
+
+  return {
+    priority,
+    severity: reviewSeverity(priority),
+    reasons,
+    recommended_action,
+    action_rationale,
+  };
+}
+
+export async function getReviewQueue(opts?: {
+  limit?: number;
+  include_stale?: boolean;
+  scope?: string[];
+  sources?: Source[];
+  exclude_sources?: Source[];
+}): Promise<{
+  ok: boolean;
+  scanned: number;
+  items: ReviewQueueItem[];
+}> {
+  const scanLimit = Math.max((opts?.limit || 25) * 4, 200);
+  const entries = await getRecentEntries({
+    limit: scanLimit,
+    include_stale: opts?.include_stale,
+    scope: opts?.scope,
+  });
+  const allowedSources = opts?.sources && opts.sources.length > 0 ? new Set(opts.sources) : null;
+  const excludedSources = opts?.exclude_sources && opts.exclude_sources.length > 0 ? new Set(opts.exclude_sources) : null;
+  const items = entries
+    .filter(node => {
+      if (allowedSources && !allowedSources.has(node.source)) return false;
+      if (excludedSources && excludedSources.has(node.source)) return false;
+      return true;
+    })
+    .map(node => {
+      const signals = reviewSignals(node);
+      return signals ? { node, ...signals } : null;
+    })
+    .filter((item): item is ReviewQueueItem => item !== null)
+    .sort((a, b) => b.priority - a.priority)
+    .slice(0, opts?.limit || 25);
+
+  return {
+    ok: true,
+    scanned: entries.length,
+    items,
+  };
+}
+
 // --- Voting signal instrumentation ---
 // Track which context nodes are served to which agents.
 // This data will inform the production voting feature:
@@ -1079,7 +1629,7 @@ export async function getRecentEntries(opts?: {
 // - Time between view and supersede/stale = endorsement signal
 
 async function trackContextViews(nodes: ContextNode[], agent: string, sessionId: string): Promise<void> {
-  const db = await getDb();
+  const db = await getDbImpl();
   const now = new DateTime(new Date().toISOString());
 
   // Fire-and-forget — don't block the response for instrumentation
@@ -1094,7 +1644,7 @@ async function trackContextViews(nodes: ContextNode[], agent: string, sessionId:
 
 // Mark what action was taken on a viewed node (for endorsement analysis)
 export async function markViewAction(nodeCid: string, agent: string, action: string): Promise<void> {
-  const db = await getDb();
+  const db = await getDbImpl();
   // Update the most recent view of this node by this agent
   await db.query(
     `UPDATE context_view SET action_taken = $action WHERE node_cid = $cid AND agent = $agent AND action_taken = NONE ORDER BY viewed_at DESC LIMIT 1`,
@@ -1116,8 +1666,11 @@ export async function getVotingSignals(opts?: {
   supersedes: number;
   stales: number;
 }>> {
-  const db = await getDb();
+  const db = await getDbImpl();
   const limit = opts?.limit || 20;
+  const expandedScope = opts?.scope && opts.scope.length > 0
+    ? expandScopeForQuery(opts.scope)
+    : null;
 
   // Get all views and aggregate in-memory (SurrealDB GROUP BY has limited conditional counting)
   const [allViews] = await db.query<[any[]]>(
@@ -1166,6 +1719,9 @@ export async function getVotingSignals(opts?: {
     );
     if (nodes && nodes.length > 0) {
       const node = nodes[0];
+      if (expandedScope && !expandedScope.some(scope => (node.scope || []).includes(scope))) {
+        continue;
+      }
       results.push({
         cid: node.cid,
         summary: node.summary || node.content?.substring(0, 80) || '',

@@ -1,0 +1,811 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import type { ContextNode, Trust } from '../engine.js';
+import {
+  __resetEngineTestDeps,
+  __setEngineTestDeps,
+  __summarizeContentForTest,
+  getReviewQueue,
+  getStatus,
+  getVotingSignals,
+  getRecentEntries,
+  queryContext,
+  queryContextDetailed,
+  recordContext,
+  resummarizeEntries,
+  resolveConflict,
+  removeAlias,
+  updateContext,
+} from '../engine.js';
+
+type ViewRecord = {
+  node_cid: string;
+  agent: string;
+  action_taken?: string | null;
+  viewed_at: string;
+};
+
+class FakeDb {
+  readonly contextNodes: ContextNode[];
+  readonly contextViews: ViewRecord[];
+  readonly auditLogs: Array<Record<string, unknown>> = [];
+
+  constructor(opts?: { contextNodes?: ContextNode[]; contextViews?: ViewRecord[] }) {
+    this.contextNodes = opts?.contextNodes ? [...opts.contextNodes] : [];
+    this.contextViews = opts?.contextViews ? [...opts.contextViews] : [];
+  }
+
+  async query<T>(sql: string, params: Record<string, unknown> = {}): Promise<[T]> {
+    if (sql.startsWith('SELECT * FROM context_node')) {
+      let results = [...this.contextNodes];
+
+      if (sql.includes('cid = $cid')) {
+        results = results.filter(node => node.cid === params.cid);
+      }
+
+      if (sql.includes("tier = 'L2'")) {
+        results = results.filter(node => node.tier === 'L2');
+      }
+
+      if (sql.includes("tier = 'L1'")) {
+        results = results.filter(node => node.tier === 'L1');
+      }
+
+      if (sql.includes("trust != 'stale'")) {
+        results = results.filter(node => node.trust !== 'stale');
+      }
+
+      if (sql.includes('tier IN $tiers')) {
+        const tiers = new Set((params.tiers as string[]) || []);
+        results = results.filter(node => tiers.has(node.tier));
+      }
+
+      if (sql.includes('source = $source')) {
+        results = results.filter(node => node.source === params.source);
+      }
+
+      if (sql.includes('source IN $sources')) {
+        const sources = new Set((params.sources as string[]) || []);
+        results = results.filter(node => sources.has(node.source));
+      }
+
+      if (sql.includes('source NOT IN $excluded_sources')) {
+        const excluded = new Set((params.excluded_sources as string[]) || []);
+        results = results.filter(node => !excluded.has(node.source));
+      }
+
+      if (sql.includes('trust IN $allowed_trusts')) {
+        const trusts = new Set((params.allowed_trusts as string[]) || []);
+        results = results.filter(node => trusts.has(node.trust));
+      }
+
+      if (sql.includes('scope CONTAINSANY $scope')) {
+        const scope = new Set((params.scope as string[]) || []);
+        results = results.filter(node => node.scope.some(tag => scope.has(tag)));
+      }
+
+      if (sql.includes('occurred_at >= $since')) {
+        const since = new Date(String(params.since)).getTime();
+        results = results.filter(node => new Date(node.occurred_at).getTime() >= since);
+      }
+
+      if (sql.includes('ORDER BY occurred_at DESC')) {
+        results.sort((a, b) => new Date(b.occurred_at).getTime() - new Date(a.occurred_at).getTime());
+      }
+
+      const limitMatch = sql.match(/LIMIT\s+(\d+)/);
+      const limit = params.limit as number | undefined;
+      if (typeof limit === 'number') {
+        results = results.slice(0, limit);
+      } else if (limitMatch) {
+        results = results.slice(0, Number(limitMatch[1]));
+      }
+
+      return [results as T];
+    }
+
+    if (sql.startsWith('SELECT node_cid, agent, action_taken, viewed_at FROM context_view')) {
+      const results = [...this.contextViews].sort(
+        (a, b) => new Date(b.viewed_at).getTime() - new Date(a.viewed_at).getTime()
+      );
+      return [results as T];
+    }
+
+    if (sql.startsWith('UPDATE $id SET trust =')) {
+      const id = params.id as string;
+      const node = this.contextNodes.find(entry => entry.id === id);
+      if (node && typeof params.trust === 'string') {
+        node.trust = params.trust as Trust;
+      }
+      return [[] as T];
+    }
+
+    if (sql.startsWith('UPDATE context_node SET summary = $summary WHERE cid = $cid')) {
+      const node = this.contextNodes.find(entry => entry.cid === params.cid);
+      if (node && typeof params.summary === 'string') {
+        node.summary = params.summary;
+      }
+      return [[] as T];
+    }
+
+    if (sql.startsWith('CREATE audit_log')) {
+      this.auditLogs.push({ sql, ...params });
+      return [[] as T];
+    }
+
+    throw new Error(`Unhandled fake DB query: ${sql}`);
+  }
+}
+
+function makeNode(overrides: Partial<ContextNode> = {}): ContextNode {
+  return {
+    id: 'context_node:default',
+    cid: 'default-cid',
+    content: 'default content',
+    summary: 'default summary',
+    embedding: [0.1, 0.2, 0.3],
+    tier: 'L3',
+    trust: 'tentative',
+    kind: 'insight',
+    author: 'tester',
+    source: 'manual',
+    occurred_at: '2026-03-28T00:00:00.000Z',
+    ingested_at: '2026-03-28T00:00:00.000Z',
+    scope: [],
+    expiry: null,
+    access_level: 'internal',
+    ...overrides,
+  };
+}
+
+test.afterEach(() => {
+  __resetEngineTestDeps();
+});
+
+test('generateSummary prefers a meaningful labeled sentence over boilerplate opening text', () => {
+  const summary = __summarizeContentForTest(`
+    test data placeholder
+    Decision: Use scoped trust and stale marking to keep shared context clean for team workflows.
+    Additional implementation details follow in later sections.
+  `);
+
+  assert.equal(
+    summary,
+    'Decision: Use scoped trust and stale marking to keep shared context clean for team workflows.'
+  );
+});
+
+test('generateSummary skips commit header boilerplate when a more useful body line exists', () => {
+  const summary = __summarizeContentForTest(`
+    [shared-context-layer@abc1234] Improve query ranking internals
+
+    Switched query ranking to include trust, tier, scope, and source quality adjustments so higher-signal context wins near ties.
+
+    Co-Authored-By: Example Agent <noreply@example.com>
+    Files changed: src/engine.ts
+  `);
+
+  assert.equal(
+    summary,
+    'Switched query ranking to include trust, tier, scope, and source quality adjustments so higher-signal context wins near ties.'
+  );
+});
+
+test('generateSummary strips git commit prefix from useful commit titles', () => {
+  const summary = __summarizeContentForTest(
+    '[shared-context-layer@9ce8548] Add .gitignore for Rust build artifacts',
+    'git_commit'
+  );
+
+  assert.equal(summary, 'Add .gitignore for Rust build artifacts');
+});
+
+test('generateSummary prefers cleaned git commit title over noisy body lines and injected context', () => {
+  const summary = __summarizeContentForTest(
+    `[shared-context-layer@408af87] Harden SCL for multi-agent reliability and data integrity
+
+Fix the L0 scope uniqueness bug found by Stateright model checker:
+# Shared Context (from team):
+#   [L1/consensus] [shared-context-layer@b614206] Add README because this is now a shared project (Jason Gale)
+
+Files changed: src/engine.ts`,
+    'git_commit'
+  );
+
+  assert.equal(summary, 'Harden SCL for multi-agent reliability and data integrity');
+});
+
+test('queryContext falls back to lexical ranking when embeddings fail', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:1',
+        cid: 'cid-1',
+        summary: 'Shared context roadmap',
+        content: 'Shared context for agent teams',
+        scope: ['shared-context-layer'],
+        trust: 'consensus',
+        tier: 'L1',
+        kind: 'decision',
+      }),
+      makeNode({
+        id: 'context_node:2',
+        cid: 'cid-2',
+        summary: 'Unrelated item',
+        content: 'Billing service retries',
+        scope: ['billing'],
+        trust: 'individual',
+        tier: 'L2',
+        kind: 'active_work',
+      }),
+      makeNode({
+        id: 'context_node:3',
+        cid: 'cid-3',
+        summary: 'Shared context but stale',
+        content: 'This should be filtered',
+        scope: ['shared-context-layer'],
+        trust: 'stale',
+        tier: 'L1',
+        kind: 'decision',
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+    generateEmbedding: async () => {
+      throw new Error('embedding offline');
+    },
+  });
+
+  const results = await queryContext({ query: 'shared context', limit: 5 });
+
+  assert.equal(results.length, 1);
+  assert.equal(results[0]?.cid, 'cid-1');
+  assert.equal(db.auditLogs.length, 1);
+});
+
+test('queryContextDetailed returns explainable ranking metadata', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:1',
+        cid: 'cid-1',
+        summary: 'Adopt explainable retrieval for scoped shared context queries',
+        content: 'This decision improves operator trust in query ranking.',
+        scope: ['shared-context-layer', 'retrieval'],
+        trust: 'consensus',
+        tier: 'L1',
+        kind: 'decision',
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+    generateEmbedding: async () => {
+      throw new Error('embedding offline');
+    },
+  });
+
+  const results = await queryContextDetailed({
+    query: 'shared context retrieval',
+    scope: ['retrieval'],
+    limit: 5,
+  });
+
+  assert.equal(results.length, 1);
+  assert.equal(results[0]?.node.cid, 'cid-1');
+  assert.equal(results[0]?.ranking_mode, 'lexical');
+  assert.equal(results[0]?.semantic_score, null);
+  assert.ok((results[0]?.lexical_score || 0) > 0);
+  assert.ok(typeof results[0]?.quality_score === 'number');
+  assert.match(results[0]?.trust_rationale || '', /consensus/);
+  assert.match(results[0]?.source_rationale || '', /manual/);
+  assert.deepEqual(results[0]?.matched_scope, ['retrieval']);
+});
+
+test('queryContextDetailed applies quality-aware ranking to prefer higher-signal context', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:commit',
+        cid: 'commit-cid',
+        summary: '[shared-context-layer@abc1234] Improve query ranking internals',
+        content: 'Improve query ranking internals for shared context retrieval.',
+        scope: ['shared-context-layer'],
+        trust: 'tentative',
+        tier: 'L3',
+        kind: 'gotcha',
+        source: 'git_commit',
+        embedding: [0.9, 0.1, 0],
+      }),
+      makeNode({
+        id: 'context_node:decision',
+        cid: 'decision-cid',
+        summary: 'Decision: explainable retrieval should prioritize durable team context',
+        content: 'Shared context retrieval should prefer consensus decisions over incidental artifacts.',
+        scope: ['shared-context-layer', 'retrieval'],
+        trust: 'consensus',
+        tier: 'L1',
+        kind: 'decision',
+        source: 'manual',
+        embedding: [0.88, 0.12, 0],
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+    generateEmbedding: async () => [1, 0, 0] as never,
+  });
+
+  const results = await queryContextDetailed({
+    query: 'shared context retrieval',
+    limit: 5,
+  });
+
+  assert.equal(results.length, 2);
+  assert.equal(results[0]?.node.cid, 'decision-cid');
+  assert.ok((results[0]?.quality_score || 0) > (results[1]?.quality_score || 0));
+  assert.ok((results[0]?.quality_reasons || []).some(reason => reason.includes('trust:consensus')));
+  assert.ok((results[1]?.quality_reasons || []).some(reason => reason.includes('source:git_commit')));
+});
+
+test('queryContextDetailed durable mode excludes git commit artifacts by default', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:commit',
+        cid: 'commit-cid',
+        summary: 'Fix voting signals',
+        content: 'Shared context maintenance via commit artifact.',
+        source: 'git_commit',
+      }),
+      makeNode({
+        id: 'context_node:roadmap',
+        cid: 'roadmap-cid',
+        summary: 'Created ROADMAP',
+        content: 'Shared context roadmap for durable team knowledge.',
+        source: 'artifact_file',
+        trust: 'consensus',
+        tier: 'L1',
+        kind: 'decision',
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+    generateEmbedding: async () => {
+      throw new Error('embedding offline');
+    },
+  });
+
+  const results = await queryContextDetailed({
+    query: 'shared context',
+    retrieval_mode: 'durable',
+    limit: 10,
+  });
+
+  assert.deepEqual(results.map(result => result.node.cid), ['roadmap-cid']);
+});
+
+test('queryContextDetailed explicit sources filter limits result set', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({ id: 'context_node:commit', cid: 'commit-cid', source: 'git_commit', summary: 'Commit item', content: 'shared context commit artifact' }),
+      makeNode({ id: 'context_node:manual', cid: 'manual-cid', source: 'manual', summary: 'Manual item', content: 'shared context manual note' }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+    generateEmbedding: async () => {
+      throw new Error('embedding offline');
+    },
+  });
+
+  const results = await queryContextDetailed({
+    query: 'shared context',
+    sources: ['manual'],
+    limit: 10,
+  });
+
+  assert.deepEqual(results.map(result => result.node.cid), ['manual-cid']);
+});
+
+test('resummarizeEntries previews and applies normalized summaries for git commits', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:legacy-commit',
+        cid: 'legacy-commit-cid',
+        source: 'git_commit',
+        summary: '[shared-context-layer@9ce8548] Add',
+        content: '[shared-context-layer@9ce8548] Add .gitignore for Rust build artifacts\n\nFiles changed: .gitignore',
+      }),
+      makeNode({
+        id: 'context_node:manual',
+        cid: 'manual-cid',
+        source: 'manual',
+        summary: 'Manual summary',
+        content: 'Decision: keep the manual summary untouched.',
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const preview = await resummarizeEntries({ source: 'git_commit', limit: 10 });
+  assert.equal(preview.scanned, 1);
+  assert.equal(preview.changed, 1);
+  assert.equal(preview.updated, 0);
+  assert.equal(preview.entries[0]?.new_summary, 'Add .gitignore for Rust build artifacts');
+  assert.equal(db.contextNodes[0]?.summary, '[shared-context-layer@9ce8548] Add');
+
+  const applied = await resummarizeEntries({ source: 'git_commit', limit: 10, apply: true });
+  assert.equal(applied.changed, 1);
+  assert.equal(applied.updated, 1);
+  assert.equal(db.contextNodes[0]?.summary, 'Add .gitignore for Rust build artifacts');
+  assert.equal(db.contextNodes[1]?.summary, 'Manual summary');
+});
+
+test('getReviewQueue prioritizes low-trust and artifact-heavy entries for review', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:tentative',
+        cid: 'tentative-cid',
+        summary: 'todo',
+        trust: 'tentative',
+        source: 'manual',
+      }),
+      makeNode({
+        id: 'context_node:commit',
+        cid: 'commit-cid',
+        summary: 'Fix',
+        trust: 'consensus',
+        source: 'git_commit',
+        embedding: [],
+      }),
+      makeNode({
+        id: 'context_node:individual',
+        cid: 'individual-cid',
+        summary: 'Captured workflow insight for team coordination',
+        trust: 'individual',
+        source: 'manual',
+      }),
+      makeNode({
+        id: 'context_node:strong',
+        cid: 'strong-cid',
+        summary: 'Decision: use durable mode for broad team queries',
+        trust: 'consensus',
+        tier: 'L1',
+        source: 'artifact_file',
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const report = await getReviewQueue({ limit: 10 });
+
+  assert.equal(report.ok, true);
+  assert.equal(report.scanned, 4);
+  assert.deepEqual(report.items.map(item => item.node.cid), [
+    'tentative-cid',
+    'commit-cid',
+    'individual-cid',
+  ]);
+  assert.equal(report.items[0]?.severity, 'high');
+  assert.equal(report.items[0]?.recommended_action, 'review');
+  assert.match(report.items[0]?.action_rationale || '', /needs human review/i);
+  assert.ok(report.items[0]?.reasons.some(reason => reason.includes('tentative')));
+  assert.equal(report.items[1]?.severity, 'medium');
+  assert.equal(report.items[1]?.recommended_action, 'stale');
+  assert.match(report.items[1]?.action_rationale || '', /retire from active retrieval/i);
+  assert.ok(report.items[1]?.reasons.some(reason => reason.includes('git commit')));
+  assert.equal(report.items[2]?.severity, 'medium');
+  assert.equal(report.items[2]?.recommended_action, 'promote');
+  assert.match(report.items[2]?.action_rationale || '', /team-level validation|promotion/i);
+  assert.ok(report.items[2]?.reasons.some(reason => reason.includes('individual trust')));
+});
+
+test('getReviewQueue supports scope and source filtering', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:git-auth',
+        cid: 'git-auth-cid',
+        summary: 'Fix auth middleware',
+        trust: 'consensus',
+        source: 'git_commit',
+        scope: ['auth'],
+      }),
+      makeNode({
+        id: 'context_node:session-auth',
+        cid: 'session-auth-cid',
+        summary: 'Temporary auth debugging note',
+        trust: 'tentative',
+        source: 'agent_session',
+        scope: ['auth'],
+      }),
+      makeNode({
+        id: 'context_node:session-billing',
+        cid: 'session-billing-cid',
+        summary: 'Temporary billing debugging note',
+        trust: 'tentative',
+        source: 'agent_session',
+        scope: ['billing'],
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const report = await getReviewQueue({
+    limit: 10,
+    scope: ['auth'],
+    sources: ['agent_session'],
+  });
+
+  assert.equal(report.ok, true);
+  assert.equal(report.scanned, 2);
+  assert.deepEqual(report.items.map(item => item.node.cid), ['session-auth-cid']);
+});
+
+test('getReviewQueue does not flag ordinary individual active work by default', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:active-work',
+        cid: 'active-work-cid',
+        summary: 'Implement structured telemetry and metrics endpoint',
+        trust: 'individual',
+        kind: 'active_work',
+        tier: 'L2',
+        source: 'manual',
+        scope: ['shared-context-layer'],
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const report = await getReviewQueue({ limit: 10, scope: ['shared-context-layer'] });
+
+  assert.equal(report.ok, true);
+  assert.equal(report.items.length, 0);
+});
+
+test('getReviewQueue does not flag durable artifact decisions with short but meaningful summaries', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:roadmap',
+        cid: 'roadmap-cid',
+        summary: 'Created ROADMAP',
+        trust: 'consensus',
+        kind: 'decision',
+        tier: 'L1',
+        source: 'artifact_file',
+        scope: ['shared-context-layer'],
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const report = await getReviewQueue({ limit: 10, scope: ['shared-context-layer'] });
+
+  assert.equal(report.ok, true);
+  assert.equal(report.items.length, 0);
+});
+
+test('getReviewQueue does not flag consensus L1 session decisions solely because of source', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:session-decision',
+        cid: 'session-decision-cid',
+        summary: 'Hardened SCL for multi-agent reliability (2026-03-25)',
+        trust: 'consensus',
+        kind: 'decision',
+        tier: 'L1',
+        source: 'agent_session',
+        scope: ['shared-context-layer'],
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const report = await getReviewQueue({ limit: 10, scope: ['shared-context-layer'] });
+
+  assert.equal(report.ok, true);
+  assert.equal(report.items.length, 0);
+});
+
+test('resolveConflict does not stale discard when kept node is missing', async () => {
+  const discard = makeNode({
+    id: 'context_node:discard',
+    cid: 'discard-cid',
+    trust: 'individual',
+    tier: 'L1',
+    kind: 'decision',
+  });
+  const db = new FakeDb({ contextNodes: [discard] });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const result = await resolveConflict({
+    keep: 'missing-cid',
+    discard: 'discard-cid',
+    author: 'tester',
+  });
+
+  assert.equal(result.success, false);
+  assert.match(result.message, /Kept node not found/);
+  assert.equal(discard.trust, 'individual');
+});
+
+test('getStatus excludes stale recent decisions', async () => {
+  const now = new Date().toISOString();
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:active',
+        cid: 'active-cid',
+        tier: 'L2',
+        trust: 'individual',
+        kind: 'active_work',
+        scope: ['shared-context-layer'],
+        occurred_at: now,
+      }),
+      makeNode({
+        id: 'context_node:live-decision',
+        cid: 'decision-cid',
+        tier: 'L1',
+        trust: 'consensus',
+        kind: 'decision',
+        scope: ['shared-context-layer'],
+        occurred_at: now,
+      }),
+      makeNode({
+        id: 'context_node:stale-decision',
+        cid: 'stale-decision-cid',
+        tier: 'L1',
+        trust: 'stale',
+        kind: 'decision',
+        scope: ['shared-context-layer'],
+        occurred_at: now,
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const status = await getStatus({ scope: ['shared-context-layer'] });
+
+  assert.equal(status.active_work.length, 1);
+  assert.deepEqual(
+    status.recent_decisions.map(node => node.cid),
+    ['decision-cid']
+  );
+});
+
+test('getVotingSignals respects scope filtering', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:auth',
+        cid: 'auth-cid',
+        summary: 'Auth roadmap',
+        trust: 'consensus',
+        tier: 'L1',
+        kind: 'decision',
+        scope: ['auth'],
+      }),
+      makeNode({
+        id: 'context_node:billing',
+        cid: 'billing-cid',
+        summary: 'Billing roadmap',
+        trust: 'consensus',
+        tier: 'L1',
+        kind: 'decision',
+        scope: ['billing'],
+      }),
+    ],
+    contextViews: [
+      { node_cid: 'auth-cid', agent: 'a1', viewed_at: '2026-03-28T00:00:00.000Z' },
+      { node_cid: 'billing-cid', agent: 'a1', viewed_at: '2026-03-28T00:00:01.000Z' },
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const signals = await getVotingSignals({ scope: ['auth'], limit: 10 });
+
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0]?.cid, 'auth-cid');
+});
+
+test('recordContext rejects empty content before any DB work', async () => {
+  let dbCalled = false;
+
+  __setEngineTestDeps({
+    getDb: async () => {
+      dbCalled = true;
+      throw new Error('db should not be reached');
+    },
+  });
+
+  await assert.rejects(
+    () => recordContext({ content: '   ', kind: 'insight', author: 'tester' }),
+    /Content is required/
+  );
+
+  assert.equal(dbCalled, false);
+});
+
+test('updateContext refuses to promote stale nodes', async () => {
+  const staleNode = makeNode({
+    id: 'context_node:stale',
+    cid: 'stale-cid',
+    trust: 'stale',
+    tier: 'L1',
+    kind: 'decision',
+  });
+  const db = new FakeDb({ contextNodes: [staleNode] });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const result = await updateContext({
+    target: 'stale-cid',
+    action: 'promote',
+    author: 'tester',
+  });
+
+  assert.equal(result.success, false);
+  assert.match(result.message, /Cannot promote a stale node/);
+});
+
+test('getRecentEntries can include stale entries for admin workflows', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({ id: 'context_node:live', cid: 'live-cid', trust: 'consensus', occurred_at: '2026-03-28T00:00:01.000Z' }),
+      makeNode({ id: 'context_node:stale', cid: 'stale-cid', trust: 'stale', occurred_at: '2026-03-28T00:00:02.000Z' }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const filtered = await getRecentEntries({ limit: 10 });
+  const inclusive = await getRecentEntries({ limit: 10, include_stale: true });
+
+  assert.deepEqual(filtered.map(entry => entry.cid), ['live-cid']);
+  assert.deepEqual(inclusive.map(entry => entry.cid), ['stale-cid', 'live-cid']);
+});

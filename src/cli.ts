@@ -80,12 +80,39 @@ function formatNodeDetail(node: any): string {
   return out;
 }
 
+function formatQueryExplanation(result: any): string {
+  const parts = [
+    `mode: ${result.ranking_mode}`,
+    `score: ${Number(result.score || 0).toFixed(3)}`,
+    `semantic: ${result.semantic_score === null || result.semantic_score === undefined ? 'n/a' : Number(result.semantic_score).toFixed(3)}`,
+    `lexical: ${result.lexical_score ?? 0}`,
+    `quality: ${Number(result.quality_score || 0).toFixed(3)}`,
+  ];
+
+  if (result.matched_scope && result.matched_scope.length > 0) {
+    parts.push(`matched scope: ${result.matched_scope.join(', ')}`);
+  }
+
+  if (result.quality_reasons && result.quality_reasons.length > 0) {
+    parts.push(`boosts: ${result.quality_reasons.join(', ')}`);
+  }
+
+  let out = `     ${c.dim}${parts.join(' | ')}${c.reset}\n`;
+  if (result.trust_rationale) {
+    out += `     ${c.dim}trust: ${result.trust_rationale}${c.reset}\n`;
+  }
+  if (result.source_rationale) {
+    out += `     ${c.dim}source: ${result.source_rationale}${c.reset}\n`;
+  }
+  return out;
+}
+
 // --- Commands ---
 
 async function cmdQuery(args: string[]) {
   const query = args.join(' ');
   if (!query) {
-    console.log(`Usage: ctx query <search text> [--scope tag1,tag2] [--limit N]`);
+    console.log(`Usage: ctx query <search text> [--scope tag1,tag2] [--limit N] [--mode balanced|durable|full] [--sources a,b] [--exclude-sources a,b] [--explain]`);
     return;
   }
 
@@ -100,9 +127,28 @@ async function cmdQuery(args: string[]) {
       opts.limit = parseInt(args[++i], 10);
       opts.query = opts.query.replace(`--limit ${args[i]}`, '').trim();
     }
+    if (args[i] === '--mode' && args[i + 1]) {
+      opts.retrieval_mode = args[++i];
+    }
+    if (args[i] === '--sources' && args[i + 1]) {
+      opts.sources = args[++i].split(',');
+    }
+    if (args[i] === '--exclude-sources' && args[i + 1]) {
+      opts.exclude_sources = args[++i].split(',');
+    }
+    if (args[i] === '--explain') {
+      opts.explain = true;
+    }
   }
   // Clean up flags from query
-  opts.query = opts.query.replace(/--scope\s+\S+/g, '').replace(/--limit\s+\S+/g, '').trim();
+  opts.query = opts.query
+    .replace(/--scope\s+\S+/g, '')
+    .replace(/--limit\s+\S+/g, '')
+    .replace(/--mode\s+\S+/g, '')
+    .replace(/--sources\s+\S+/g, '')
+    .replace(/--exclude-sources\s+\S+/g, '')
+    .replace(/--explain/g, '')
+    .trim();
 
   const data = await post('/api/query', opts);
   if (!data.results || data.results.length === 0) {
@@ -113,6 +159,9 @@ async function cmdQuery(args: string[]) {
   console.log(`\n${c.bold}Found ${data.results.length} result(s):${c.reset}\n`);
   for (let i = 0; i < data.results.length; i++) {
     console.log(formatNode(data.results[i], i));
+    if (opts.explain && data.explain && data.explain[i]) {
+      process.stdout.write(formatQueryExplanation(data.explain[i]));
+    }
   }
 }
 
@@ -300,6 +349,213 @@ async function cmdObserve(args: string[]) {
   console.log(`${c.green}Recorded${c.reset} ${c.dim}(${result.cid})${c.reset}`);
 }
 
+async function cmdDoctor() {
+  const [health, doctor] = await Promise.all([
+    get('/health'),
+    get('/api/doctor'),
+  ]);
+
+  console.log(`\n${c.bold}SCL Doctor${c.reset}\n`);
+  console.log(`  Server:  ${doctor.ok ? c.green + 'ok' : c.red + 'degraded'}${c.reset}`);
+  console.log(`  Version: ${health.version}`);
+  console.log(`  DB:      ${doctor.checks.db.ok ? c.green + 'ok' : c.red + 'fail'}${c.reset} ${c.dim}${doctor.checks.db.message || ''}${c.reset}`);
+  console.log(`  Ollama:  ${doctor.checks.ollama.ok ? c.green + 'ok' : c.red + 'fail'}${c.reset} ${c.dim}${doctor.checks.ollama.message || ''}${c.reset}`);
+  console.log(`  Uptime:  ${doctor.metrics.uptime_seconds}s`);
+  console.log(`\n${c.bold}Counters${c.reset}`);
+  for (const [key, value] of Object.entries(doctor.metrics.counters)) {
+    console.log(`  ${key.padEnd(24)} ${String(value).padStart(6)}`);
+  }
+}
+
+async function cmdHygiene() {
+  const report = await get('/api/hygiene');
+
+  console.log(`\n${c.bold}SCL Hygiene${c.reset}\n`);
+  console.log(`  Sampled entries:      ${report.sampled_entries}`);
+  console.log(`  Stale entries:        ${report.stale_entries}`);
+  console.log(`  Missing embeddings:   ${report.missing_embeddings}`);
+  console.log(`  Observation entries:  ${report.observation_entries}`);
+  console.log(`  Likely test total:    ${report.likely_test_entries_total}`);
+  console.log(`  Likely test active:   ${report.likely_test_entries_active}`);
+  console.log(`  Likely test stale:    ${report.likely_test_entries_stale}`);
+
+  if (report.likely_test_cids_active && report.likely_test_cids_active.length > 0) {
+    console.log(`\n${c.bold}Likely Test CIDs (Active)${c.reset}`);
+    for (const cid of report.likely_test_cids_active) {
+      console.log(`  ${cid}`);
+    }
+  }
+
+  if (report.likely_test_cids_stale && report.likely_test_cids_stale.length > 0) {
+    console.log(`\n${c.bold}Likely Test CIDs (Already Stale)${c.reset}`);
+    for (const cid of report.likely_test_cids_stale) {
+      console.log(`  ${cid}`);
+    }
+  }
+}
+
+async function cmdCleanupTestData(args: string[]) {
+  const apply = args.includes('--apply');
+  const authorFlag = args.find(arg => arg.startsWith('--author='));
+  const author = authorFlag ? authorFlag.split('=')[1] : (process.env.SCL_AUTHOR || process.env.USER || 'unknown');
+
+  const report = await get('/api/hygiene');
+  const cids: string[] = report.likely_test_cids_active || [];
+
+  if (cids.length === 0) {
+    console.log(`\n${c.green}No likely test/demo entries found.${c.reset}`);
+    return;
+  }
+
+  console.log(`\n${c.bold}Cleanup Preview${c.reset}\n`);
+  console.log(`  Likely test/demo entries: ${c.yellow}${cids.length}${c.reset}`);
+  for (const cid of cids) {
+    console.log(`  ${cid}`);
+  }
+
+  if (!apply) {
+    console.log(`\n${c.dim}Dry run only. Re-run with --apply to mark these entries stale.${c.reset}`);
+    return;
+  }
+
+  const result = await post('/api/admin/stale', {
+    cids,
+    author,
+    reason: 'bulk cleanup of likely test/demo context',
+  });
+
+  console.log(`\n${c.green}Marked stale:${c.reset} ${result.updated}`);
+}
+
+async function cmdResummarizeArtifacts(args: string[]) {
+  const apply = args.includes('--apply');
+  let source = 'git_commit';
+  let limit = 100;
+  const includeStale = args.includes('--include-stale');
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--source' && args[i + 1]) source = args[++i];
+    else if (args[i] === '--limit' && args[i + 1]) limit = parseInt(args[++i], 10);
+  }
+
+  const result = await post('/api/admin/resummarize', {
+    source,
+    limit,
+    include_stale: includeStale,
+    apply,
+  });
+
+  console.log(`\n${c.bold}Resummarize Preview${c.reset}\n`);
+  console.log(`  Source:   ${source}`);
+  console.log(`  Scanned:  ${result.scanned}`);
+  console.log(`  Changed:  ${result.changed}`);
+  console.log(`  Updated:  ${result.updated}`);
+
+  const entries = result.entries || [];
+  if (entries.length > 0) {
+    console.log(`\n${c.bold}Summary Changes${c.reset}`);
+    for (const entry of entries.slice(0, 20)) {
+      console.log(`  ${entry.cid}`);
+      console.log(`    old: ${entry.old_summary}`);
+      console.log(`    new: ${entry.new_summary}`);
+    }
+  }
+
+  if (!apply) {
+    console.log(`\n${c.dim}Dry run only. Re-run with --apply to persist these summaries.${c.reset}`);
+  }
+}
+
+async function cmdReviewQueue(args: string[]) {
+  let limit = 25;
+  const includeStale = args.includes('--include-stale');
+  let scope: string | undefined;
+  let sources: string | undefined;
+  let excludeSources: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--limit' && args[i + 1]) limit = parseInt(args[++i], 10);
+    else if (args[i] === '--scope' && args[i + 1]) scope = args[++i];
+    else if (args[i] === '--sources' && args[i + 1]) sources = args[++i];
+    else if (args[i] === '--exclude-sources' && args[i + 1]) excludeSources = args[++i];
+  }
+
+  const params = new URLSearchParams();
+  params.set('limit', String(limit));
+  if (includeStale) params.set('include_stale', 'true');
+  if (scope) params.set('scope', scope);
+  if (sources) params.set('sources', sources);
+  if (excludeSources) params.set('exclude_sources', excludeSources);
+
+  const report = await get(`/api/review-queue?${params}`);
+  const items = report.items || [];
+
+  console.log(`\n${c.bold}Review Queue${c.reset}\n`);
+  console.log(`  Scanned: ${report.scanned}`);
+  console.log(`  Items:   ${items.length}`);
+
+  if (items.length === 0) {
+    console.log(`\n${c.green}No review items right now.${c.reset}`);
+    return;
+  }
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    console.log(`\n${c.bold}${String(i + 1).padStart(2)}.${c.reset} ${formatNode(item.node).trimEnd()}`);
+    console.log(`     ${c.dim}priority: ${item.priority} | severity: ${item.severity} | action: ${item.recommended_action} | trust: ${item.node.trust} | source: ${item.node.source}${c.reset}`);
+    if (item.action_rationale) {
+      console.log(`     ${c.dim}why action: ${item.action_rationale}${c.reset}`);
+    }
+    if (item.reasons && item.reasons.length > 0) {
+      console.log(`     ${c.dim}reasons: ${item.reasons.join('; ')}${c.reset}`);
+    }
+  }
+}
+
+async function cmdReviewAction(args: string[]) {
+  const target = args[0];
+  const action = args[1];
+  if (!target || !action) {
+    console.log(`Usage: ctx review <cid> <promote|stale|supersede|demote|expire> [--reason text] [--author X] [--superseded-by CID]`);
+    return;
+  }
+
+  let author = process.env.SCL_AUTHOR || process.env.USER || 'unknown';
+  let reason: string | undefined;
+  let supersededBy: string | undefined;
+
+  for (let i = 2; i < args.length; i++) {
+    if (args[i] === '--author' && args[i + 1]) author = args[++i];
+    else if (args[i] === '--superseded-by' && args[i + 1]) supersededBy = args[++i];
+    else if (args[i] === '--reason' && args[i + 1]) {
+      const parts: string[] = [];
+      i++;
+      while (i < args.length && !args[i].startsWith('--')) {
+        parts.push(args[i]);
+        i++;
+      }
+      i--;
+      reason = parts.join(' ');
+    }
+  }
+
+  const result = await post('/api/review-queue/action', {
+    target,
+    action,
+    author,
+    reason,
+    superseded_by: supersededBy,
+  });
+
+  if (!result.ok) {
+    console.log(`${c.red}Failed:${c.reset} ${result.message}`);
+    return;
+  }
+
+  console.log(`${c.green}Updated:${c.reset} ${target}`);
+  console.log(`  ${c.dim}${result.message}${c.reset}`);
+}
+
 // --- Main ---
 function usage() {
   console.log(`
@@ -307,12 +563,22 @@ ${c.bold}ctx${c.reset} — Shared Context Layer CLI
 
 ${c.bold}Usage:${c.reset}
   ctx query <text> [--scope tag] [--limit N]   Search context semantically
+                                               Add --mode durable to hide raw commit artifacts by default
   ctx status [scope...]                         Active work + recent decisions
   ctx conflicts [scope...]                      Unresolved contradictions
   ctx log [--limit N] [--scope tag] [--kind K]  Recent entries chronologically
   ctx aliases [add|rm|list]                     Manage scope aliases
   ctx signals [--limit N] [--scope tag]         Voting signal analysis
   ctx observe <note>                            Record a human observation
+  ctx doctor                                    Run health and telemetry checks
+  ctx hygiene                                   Show data hygiene and likely test-data signals
+  ctx cleanup-test-data [--apply] [--author=X]  Preview or stale likely test/demo entries
+  ctx resummarize-artifacts [--apply] [--source git_commit] [--limit N] [--include-stale]
+                                                Preview or update normalized summaries for stored artifacts
+  ctx review-queue [--limit N] [--include-stale] [--scope tag1,tag2] [--sources a,b] [--exclude-sources a,b]
+                                                Show low-confidence or artifact-heavy entries needing review
+  ctx review <cid> <action> [--reason text] [--author X] [--superseded-by CID]
+                                                Apply a curation action to one review item
 
 ${c.bold}Environment:${c.reset}
   SCL_URL   Server URL (default: http://127.0.0.1:3100)
@@ -351,6 +617,24 @@ async function main() {
         break;
       case 'observe': case 'o': case 'note':
         await cmdObserve(rest);
+        break;
+      case 'doctor':
+        await cmdDoctor();
+        break;
+      case 'hygiene':
+        await cmdHygiene();
+        break;
+      case 'cleanup-test-data':
+        await cmdCleanupTestData(rest);
+        break;
+      case 'resummarize-artifacts':
+        await cmdResummarizeArtifacts(rest);
+        break;
+      case 'review-queue':
+        await cmdReviewQueue(rest);
+        break;
+      case 'review':
+        await cmdReviewAction(rest);
         break;
       default:
         console.error(`${c.red}Unknown command: ${cmd}${c.reset}`);

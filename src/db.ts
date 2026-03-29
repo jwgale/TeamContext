@@ -1,6 +1,7 @@
 // SurrealDB connection and initialization
 import { Surreal } from 'surrealdb';
 import { SCHEMA } from './schema.js';
+import { incrementCounter, logError, logInfo, logWarn } from './telemetry.js';
 
 const SURREAL_URL = process.env.SURREAL_URL || 'http://127.0.0.1:8000';
 const SURREAL_USER = process.env.SURREAL_USER || 'root';
@@ -23,10 +24,11 @@ export async function getDb(): Promise<Surreal> {
   if (db) {
     // Verify connection is still alive
     try {
-      await db.query('SELECT 1');
+      await db.query('RETURN 1');
       return db;
     } catch {
-      console.log('SurrealDB connection lost, reconnecting...');
+      incrementCounter('db_reconnects');
+      logWarn('db.connection_lost', { url: SURREAL_URL });
       db = null;
     }
   }
@@ -37,13 +39,20 @@ export async function getDb(): Promise<Surreal> {
     try {
       db = await createConnection();
       if (attempt > 0) {
-        console.log(`SurrealDB reconnected after ${attempt + 1} attempts`);
+        logInfo('db.reconnected', { attempts: attempt + 1, url: SURREAL_URL });
       }
       return db;
     } catch (err) {
       lastError = err as Error;
       const delay = RETRY_BASE_MS * Math.pow(2, attempt);
-      console.error(`SurrealDB connection attempt ${attempt + 1}/${MAX_RETRIES} failed: ${lastError.message}`);
+      incrementCounter('db_connection_failures');
+      logError('db.connection_failed', {
+        attempt: attempt + 1,
+        max_retries: MAX_RETRIES,
+        delay_ms: delay,
+        message: lastError.message,
+        url: SURREAL_URL,
+      });
       if (attempt < MAX_RETRIES - 1) {
         await new Promise(resolve => setTimeout(resolve, delay));
       }
@@ -66,10 +75,10 @@ export async function initSchema(): Promise<void> {
       await conn.query(stmt);
     } catch (err) {
       errors++;
-      console.error(`Schema statement warning: ${(err as Error).message}`);
+      logWarn('db.schema_warning', { message: (err as Error).message });
     }
   }
-  console.log(`Schema initialized (${statements.length} statements, ${errors} warnings)`);
+  logInfo('db.schema_initialized', { statements: statements.length, warnings: errors });
 }
 
 export async function closeDb(): Promise<void> {
