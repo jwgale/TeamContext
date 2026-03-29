@@ -157,6 +157,75 @@
     .overview-warn .overview-value { color: var(--accent-amber); }
     .overview-bad .overview-value { color: var(--accent-red); }
 
+    .action-list {
+      padding: 0;
+      max-height: 420px;
+      overflow-y: auto;
+    }
+
+    .action-item {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .action-item:last-child { border-bottom: none; }
+
+    .action-summary {
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+
+    .action-meta {
+      font-size: 12px;
+      color: var(--text-secondary);
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+
+    .action-reason {
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin-bottom: 10px;
+    }
+
+    .action-controls {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .action-btn {
+      border: 1px solid var(--border);
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .action-btn:hover {
+      background: var(--bg-card-hover);
+    }
+
+    .action-btn.promote {
+      border-color: rgba(52, 211, 153, 0.4);
+      color: var(--accent-green);
+    }
+
+    .action-btn.stale {
+      border-color: rgba(239, 68, 68, 0.4);
+      color: var(--accent-red);
+    }
+
+    .action-btn:disabled {
+      opacity: 0.5;
+      cursor: wait;
+    }
+
     .card-header {
       display: flex;
       align-items: center;
@@ -573,6 +642,20 @@
     </div>
   </div>
 
+  <!-- Pilot Actions -->
+  <div class="card">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-pink)"></span>
+        Pilot Actions
+      </div>
+      <span class="card-count" id="actions-count">0</span>
+    </div>
+    <div class="action-list" id="actions-body" role="list" aria-label="Current pilot action queue">
+      <div class="empty-state">Loading&hellip;</div>
+    </div>
+  </div>
+
   <!-- Voting Signals -->
   <div class="card full-width">
     <div class="card-header">
@@ -638,6 +721,16 @@ function escapeHtml(str) {
 
 async function fetchJson(path) {
   const res = await fetch(`${BASE}${path}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function postJson(path, body) {
+  const res = await fetch(`${BASE}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
@@ -874,20 +967,72 @@ function renderOverview(doctor, hygiene, reviewQueue, logEntries) {
   `).join('');
 }
 
+function renderPilotActions(reviewQueue) {
+  const el = document.getElementById('actions-body');
+  const items = reviewQueue?.items || [];
+  document.getElementById('actions-count').textContent = items.length;
+
+  if (items.length === 0) {
+    el.innerHTML = '<div class="empty-state">No current pilot actions</div>';
+    return;
+  }
+
+  el.innerHTML = items.slice(0, 8).map(item => `
+    <div class="action-item" role="listitem" data-cid="${escapeHtml(item.node.cid)}">
+      <div class="action-summary">${escapeHtml(item.node.summary)}</div>
+      <div class="action-meta">
+        <span>${escapeHtml(item.node.tier)}</span>
+        <span>${escapeHtml(item.node.trust)}</span>
+        <span>${escapeHtml(item.curation_policy)}</span>
+        <span>${escapeHtml(item.recommended_action)}</span>
+      </div>
+      <div class="action-reason">${escapeHtml(item.action_rationale || item.policy_rationale || '')}</div>
+      <div class="action-controls">
+        <button class="action-btn stale" data-action="stale" data-cid="${escapeHtml(item.node.cid)}">Mark Stale</button>
+        <button class="action-btn promote" data-action="promote" data-cid="${escapeHtml(item.node.cid)}">Promote</button>
+      </div>
+    </div>
+  `).join('');
+
+  el.querySelectorAll('button[data-action]').forEach(button => {
+    button.addEventListener('click', async event => {
+      const target = event.currentTarget;
+      const cid = target.getAttribute('data-cid');
+      const action = target.getAttribute('data-action');
+      if (!cid || !action) return;
+      target.disabled = true;
+      try {
+        await postJson('/api/review-queue/action', {
+          target: cid,
+          action,
+          author: 'dashboard-operator',
+          reason: `dashboard ${action} action`,
+        });
+        await refresh();
+      } catch (err) {
+        alert(`Action failed: ${err.message}`);
+        target.disabled = false;
+      }
+    });
+  });
+}
+
 // --- Data fetching ---
 
 async function refresh() {
   try {
+    const since = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
     const [logData, conflictData, signalData, doctorData, hygieneData, reviewQueueData] = await Promise.all([
       fetchJson('/api/log?limit=15'),
       fetchJson('/api/conflicts'),
       fetchJson('/api/signals?limit=15'),
       fetchJson('/api/doctor'),
       fetchJson('/api/hygiene'),
-      fetchJson('/api/review-queue?limit=10'),
+      fetchJson(`/api/review-queue?limit=10&since=${encodeURIComponent(since)}&exclude_sources=git_commit&pilot_mode=true`),
     ]);
 
     renderOverview(doctorData, hygieneData, reviewQueueData, logData.entries || []);
+    renderPilotActions(reviewQueueData);
     renderTimeline(logData.entries || []);
     renderConflicts(conflictData.conflicts || []);
     renderSignals(signalData.signals || []);

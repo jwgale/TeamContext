@@ -376,6 +376,7 @@ async function cmdPilotReport() {
   console.log(`\n${c.bold}SCL Pilot Report${c.reset}\n`);
   console.log(`  Health:             ${report.ok ? c.green + 'ok' : c.red + 'degraded'}${c.reset}`);
   console.log(`  Review queue:       ${report.review_queue.items.length}`);
+  console.log(`  Trace backlog:      ${report.review_queue_backlog}`);
   console.log(`  Promotable queue:   ${report.promotable_queue.items.length}`);
   console.log(`  Stale-prone active: ${report.hygiene.stale_prone_entries_active}`);
   console.log(`  Test noise active:  ${report.hygiene.likely_test_entries_active}`);
@@ -422,6 +423,7 @@ function buildPilotWeeklyReport(report: any, weekLabel: string, scopeLabel: stri
     'System state:',
     `- Health: ${report.ok ? 'ok' : 'degraded'}`,
     `- Review queue: ${report.review_queue.items.length}`,
+    `- Trace backlog: ${report.review_queue_backlog}`,
     `- Promotable queue: ${report.promotable_queue.items.length}`,
     `- Stale-prone active: ${report.hygiene.stale_prone_entries_active}`,
     `- Likely test noise active: ${report.hygiene.likely_test_entries_active}`,
@@ -683,6 +685,8 @@ async function cmdReviewQueue(args: string[]) {
   let scope: string | undefined;
   let sources: string | undefined;
   let excludeSources: string | undefined;
+  let since: string | undefined;
+  const pilotMode = args.includes('--pilot-mode');
   let policies: string | undefined;
   let actions: string | undefined;
 
@@ -691,6 +695,7 @@ async function cmdReviewQueue(args: string[]) {
     else if (args[i] === '--scope' && args[i + 1]) scope = args[++i];
     else if (args[i] === '--sources' && args[i + 1]) sources = args[++i];
     else if (args[i] === '--exclude-sources' && args[i + 1]) excludeSources = args[++i];
+    else if (args[i] === '--since' && args[i + 1]) since = args[++i];
     else if (args[i] === '--policies' && args[i + 1]) policies = args[++i];
     else if (args[i] === '--actions' && args[i + 1]) actions = args[++i];
   }
@@ -701,6 +706,8 @@ async function cmdReviewQueue(args: string[]) {
   if (scope) params.set('scope', scope);
   if (sources) params.set('sources', sources);
   if (excludeSources) params.set('exclude_sources', excludeSources);
+  if (since) params.set('since', since);
+  if (pilotMode) params.set('pilot_mode', 'true');
   if (policies) params.set('policies', policies);
   if (actions) params.set('actions', actions);
 
@@ -802,7 +809,7 @@ ${c.bold}Usage:${c.reset}
                                                 Preview or promote entries classified as promotable
   ctx resummarize-artifacts [--apply] [--source git_commit] [--limit N] [--include-stale]
                                                 Preview or update normalized summaries for stored artifacts
-  ctx review-queue [--limit N] [--include-stale] [--scope tag1,tag2] [--sources a,b] [--exclude-sources a,b] [--policies a,b] [--actions a,b]
+  ctx review-queue [--limit N] [--include-stale] [--scope tag1,tag2] [--sources a,b] [--exclude-sources a,b] [--since ISO_DATE] [--pilot-mode] [--policies a,b] [--actions a,b]
                                                 Show low-confidence or artifact-heavy entries needing review
   ctx review <cid> <action> [--reason text] [--author X] [--superseded-by CID]
                                                 Apply a curation action to one review item

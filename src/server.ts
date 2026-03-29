@@ -22,6 +22,7 @@ import {
   getVotingSignals,
   getReviewQueue,
   classifyCurationPolicy,
+  isLikelyPilotNoise,
   resummarizeEntries,
   loadAliases,
   addAlias,
@@ -122,11 +123,9 @@ async function runHygieneReport(): Promise<{
 }> {
   const entries = await getRecentEntries({ limit: 500, include_stale: true });
   const activeEntries = entries.filter(entry => entry.trust !== 'stale');
-  const testLikePattern = /(^test[-_:])|\b(test data|demo|sample|dummy|placeholder|fixture)\b/i;
   const likelyTestEntries = entries.filter(entry =>
     classifyCurationPolicy(entry).policy !== 'durable' && (
-      testLikePattern.test(entry.summary || '') ||
-      testLikePattern.test(entry.content || '')
+      isLikelyPilotNoise(entry)
     )
   );
   const likelyTestActive = likelyTestEntries.filter(entry => entry.trust !== 'stale');
@@ -157,17 +156,19 @@ async function runPilotSummary(): Promise<{
   health: Awaited<ReturnType<typeof runDoctor>>;
   hygiene: Awaited<ReturnType<typeof runHygieneReport>>;
   review_queue: Awaited<ReturnType<typeof getReviewQueue>>;
+  review_queue_backlog: number;
   promotable_queue: Awaited<ReturnType<typeof getReviewQueue>>;
   recent_entries: number;
   active_authors: number;
   active_scopes: number;
 }> {
+  const actionableSince = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
   const [health, hygiene, reviewQueue, promotableQueue, entries] = await Promise.all([
     runDoctor(),
     runHygieneReport(),
-    getReviewQueue({ limit: 20 }),
-    getReviewQueue({ limit: 20, policies: ['promotable'], actions: ['promote'] }),
-    getRecentEntries({ limit: 50 }),
+    getReviewQueue({ limit: 20, since: actionableSince, exclude_sources: ['git_commit'], pilot_mode: true }),
+    getReviewQueue({ limit: 20, since: actionableSince, policies: ['promotable'], actions: ['promote'], pilot_mode: true }),
+    getRecentEntries({ limit: 50, since: actionableSince }),
   ]);
 
   const activeAuthors = new Set(entries.map(entry => entry.author).filter(Boolean));
@@ -178,6 +179,7 @@ async function runPilotSummary(): Promise<{
     health,
     hygiene,
     review_queue: reviewQueue,
+    review_queue_backlog: hygiene.stale_prone_entries_active,
     promotable_queue: promotableQueue,
     recent_entries: entries.length,
     active_authors: activeAuthors.size,
@@ -856,11 +858,13 @@ async function main() {
             const limit = parseInt(url.searchParams.get('limit') || '25', 10);
             const include_stale = url.searchParams.get('include_stale') === 'true';
             const scope = url.searchParams.get('scope')?.split(',').filter(Boolean);
+            const since = url.searchParams.get('since') || undefined;
+            const pilot_mode = url.searchParams.get('pilot_mode') === 'true';
             const sources = url.searchParams.get('sources')?.split(',').filter(Boolean) as Source[] | undefined;
             const exclude_sources = url.searchParams.get('exclude_sources')?.split(',').filter(Boolean) as Source[] | undefined;
             const policies = url.searchParams.get('policies')?.split(',').filter(Boolean) as Array<'durable' | 'promotable' | 'review_only' | 'stale_prone'> | undefined;
             const actions = url.searchParams.get('actions')?.split(',').filter(Boolean) as Array<'review' | 'promote' | 'stale'> | undefined;
-            const report = await getReviewQueue({ limit, include_stale, scope, sources, exclude_sources, policies, actions });
+            const report = await getReviewQueue({ limit, include_stale, scope, sources, exclude_sources, since, pilot_mode, policies, actions });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify(report));
           } else {

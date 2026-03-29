@@ -608,6 +608,85 @@ test('getReviewQueue can filter promotable endorsement candidates', async () => 
   assert.equal(report.items[0]?.recommended_action, 'promote');
 });
 
+test('getReviewQueue supports since filtering for current actionable work', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:recent',
+        cid: 'recent-cid',
+        summary: 'Temporary recent operator note',
+        trust: 'tentative',
+        source: 'agent_session',
+        occurred_at: '2026-03-28T00:00:00.000Z',
+      }),
+      makeNode({
+        id: 'context_node:old',
+        cid: 'old-cid',
+        summary: 'Temporary old operator note',
+        trust: 'tentative',
+        source: 'agent_session',
+        occurred_at: '2026-03-01T00:00:00.000Z',
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const report = await getReviewQueue({
+    limit: 10,
+    since: '2026-03-20T00:00:00.000Z',
+  });
+
+  assert.equal(report.ok, true);
+  assert.equal(report.scanned, 1);
+  assert.deepEqual(report.items.map(item => item.node.cid), ['recent-cid']);
+});
+
+test('getReviewQueue pilot mode excludes observations and test-like records', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:observation',
+        cid: 'observation-cid',
+        summary: 'Observation: testing the observe command',
+        trust: 'tentative',
+        source: 'manual',
+        scope: ['observations'],
+      }),
+      makeNode({
+        id: 'context_node:test-record',
+        cid: 'test-cid',
+        summary: 'Test hardening validation',
+        trust: 'tentative',
+        source: 'agent_session',
+        scope: ['test-signals'],
+      }),
+      makeNode({
+        id: 'context_node:real',
+        cid: 'real-cid',
+        summary: 'Important temporary deployment gotcha',
+        trust: 'tentative',
+        source: 'agent_session',
+        scope: ['shared-context-layer'],
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const report = await getReviewQueue({
+    limit: 10,
+    pilot_mode: true,
+  });
+
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.items.map(item => item.node.cid), ['real-cid']);
+});
+
 test('getReviewQueue does not flag ordinary individual active work by default', async () => {
   const db = new FakeDb({
     contextNodes: [

@@ -597,6 +597,13 @@ export function classifyCurationPolicy(node: ContextNode): {
   };
 }
 
+export function isLikelyPilotNoise(node: ContextNode): boolean {
+  const testLikePattern = /(^test[-_:])|\b(test data|demo|sample|dummy|placeholder|fixture|throwaway)\b/i;
+  if ((node.scope || []).includes('observations')) return true;
+  if ((node.scope || []).some(tag => /^test/i.test(tag))) return true;
+  return testLikePattern.test(node.summary || '') || testLikePattern.test(node.content || '');
+}
+
 function qualitySignals(node: ContextNode, matchedScope: string[]): { score: number; reasons: string[] } {
   const reasons: string[] = [];
   let score = 0;
@@ -1453,6 +1460,7 @@ export async function getRecentEntries(opts?: {
   scope?: string[];
   kind?: Kind;
   include_stale?: boolean;
+  since?: string;
 }): Promise<ContextNode[]> {
   const db = await getDbImpl();
   const conditions: string[] = [];
@@ -1471,6 +1479,11 @@ export async function getRecentEntries(opts?: {
   if (opts?.kind) {
     conditions.push('kind = $kind');
     params.kind = opts.kind;
+  }
+
+  if (opts?.since) {
+    conditions.push('occurred_at >= $since');
+    params.since = new DateTime(opts.since);
   }
 
   const limit = opts?.limit || 20;
@@ -1633,6 +1646,8 @@ export async function getReviewQueue(opts?: {
   scope?: string[];
   sources?: Source[];
   exclude_sources?: Source[];
+  since?: string;
+  pilot_mode?: boolean;
   policies?: Array<'durable' | 'promotable' | 'review_only' | 'stale_prone'>;
   actions?: Array<'review' | 'promote' | 'stale'>;
 }): Promise<{
@@ -1645,6 +1660,7 @@ export async function getReviewQueue(opts?: {
     limit: scanLimit,
     include_stale: opts?.include_stale,
     scope: opts?.scope,
+    since: opts?.since,
   });
   const allowedSources = opts?.sources && opts.sources.length > 0 ? new Set(opts.sources) : null;
   const excludedSources = opts?.exclude_sources && opts.exclude_sources.length > 0 ? new Set(opts.exclude_sources) : null;
@@ -1654,6 +1670,7 @@ export async function getReviewQueue(opts?: {
     .filter(node => {
       if (allowedSources && !allowedSources.has(node.source)) return false;
       if (excludedSources && excludedSources.has(node.source)) return false;
+      if (opts?.pilot_mode && isLikelyPilotNoise(node)) return false;
       return true;
     })
     .map(node => {

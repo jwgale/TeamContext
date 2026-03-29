@@ -113,6 +113,7 @@ test('server smoke endpoints are reachable', async () => {
     const pilotSummary = await pilotSummaryRes.json() as {
       ok: boolean;
       review_queue: { items: unknown[] };
+      review_queue_backlog: number;
       promotable_queue: { items: unknown[] };
       active_authors: number;
       active_scopes: number;
@@ -141,6 +142,7 @@ test('server smoke endpoints are reachable', async () => {
     assert.ok(Array.isArray(resummarize.entries));
     assert.ok(Array.isArray(reviewQueue.items));
     assert.ok(Array.isArray(pilotSummary.review_queue.items));
+    assert.ok(typeof pilotSummary.review_queue_backlog === 'number');
     assert.ok(Array.isArray(pilotSummary.promotable_queue.items));
     assert.ok(typeof hygiene.sampled_entries === 'number');
     assert.ok(typeof hygiene.stale_prone_entries_active === 'number');
