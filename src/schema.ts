@@ -79,6 +79,10 @@ DEFINE TABLE IF NOT EXISTS namespace_registry SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS namespace ON namespace_registry TYPE string;
 DEFINE FIELD IF NOT EXISTS description ON namespace_registry TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS owner ON namespace_registry TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS default_access ON namespace_registry TYPE option<string>
+  ASSERT $value = NONE OR $value IN ['public', 'internal', 'confidential', 'restricted'];
+DEFINE FIELD IF NOT EXISTS max_access ON namespace_registry TYPE option<string>
+  ASSERT $value = NONE OR $value IN ['public', 'internal', 'confidential', 'restricted'];
 DEFINE FIELD IF NOT EXISTS created_at ON namespace_registry TYPE datetime;
 DEFINE INDEX IF NOT EXISTS idx_namespace_registry ON namespace_registry FIELDS namespace UNIQUE;
 

@@ -517,7 +517,10 @@ async function cmdNamespaces() {
     for (const item of data.registry) {
       const description = item.description ? ` | ${item.description}` : '';
       const owner = item.owner ? ` | owner: ${item.owner}` : '';
-      console.log(`  ${String(item.namespace).padEnd(24)}${description}${owner}`);
+      const policy = item.default_access || item.max_access
+        ? ` | access: ${item.default_access || 'internal'} -> ${item.max_access || 'restricted'}`
+        : '';
+      console.log(`  ${String(item.namespace).padEnd(24)}${description}${owner}${policy}`);
     }
   }
 }
@@ -533,18 +536,28 @@ async function cmdNamespacesManage(args: string[]) {
   if (subcmd === 'add') {
     const namespace = args[1];
     if (!namespace) {
-      console.log(`Usage: ctx namespaces add <namespace> [--description TEXT] [--owner NAME]`);
+      console.log(`Usage: ctx namespaces add <namespace> [--description TEXT] [--owner NAME] [--default-access LEVEL] [--max-access LEVEL]`);
       return;
     }
 
     let description: string | undefined;
     let owner: string | undefined;
+    let defaultAccess: 'public' | 'internal' | 'confidential' | 'restricted' | undefined;
+    let maxAccess: 'public' | 'internal' | 'confidential' | 'restricted' | undefined;
     for (let i = 2; i < args.length; i++) {
       if (args[i] === '--description' && args[i + 1]) description = args[++i];
       else if (args[i] === '--owner' && args[i + 1]) owner = args[++i];
+      else if (args[i] === '--default-access' && args[i + 1]) defaultAccess = args[++i] as typeof defaultAccess;
+      else if (args[i] === '--max-access' && args[i + 1]) maxAccess = args[++i] as typeof maxAccess;
     }
 
-    await post('/api/namespaces', { namespace, description, owner });
+    await post('/api/namespaces', {
+      namespace,
+      description,
+      owner,
+      default_access: defaultAccess,
+      max_access: maxAccess,
+    });
     console.log(`${c.green}Registered${c.reset} namespace ${c.bold}${namespace}${c.reset}`);
     return;
   }
@@ -585,6 +598,82 @@ async function cmdGovernanceSummary() {
   console.log(`\n${c.bold}Namespace / Access Matrix${c.reset}`);
   for (const item of data.namespace_access_matrix || []) {
     console.log(`  ${String(item.namespace).padEnd(20)} ${String(item.access_level).padEnd(14)} ${String(item.count).padStart(5)}`);
+  }
+
+  if (Array.isArray(data.namespace_roots) && data.namespace_roots.length > 0) {
+    console.log(`\n${c.bold}Namespace Roots${c.reset}`);
+    for (const item of data.namespace_roots) {
+      console.log(`  ${String(item.root).padEnd(20)} namespaces: ${String(item.namespaces).padStart(3)} | entries: ${String(item.entries).padStart(5)}`);
+    }
+  }
+
+  if (Array.isArray(data.registry) && data.registry.length > 0) {
+    console.log(`\n${c.bold}Registry Policies${c.reset}`);
+    for (const item of data.registry) {
+      console.log(`  ${String(item.namespace).padEnd(24)} owner: ${item.owner || 'none'} | access: ${item.default_access || 'internal'} -> ${item.max_access || 'restricted'}`);
+    }
+  }
+}
+
+async function cmdGovernanceAudit() {
+  const data = await get('/api/governance-audit');
+  console.log(`\n${c.bold}Governance Audit${c.reset}\n`);
+  console.log(`  Namespaces in use:      ${data.namespaces_in_use}`);
+  console.log(`  Registered namespaces:  ${data.registered_namespaces}`);
+  console.log(`  Default sensitive rows: ${data.default_namespace_sensitive_entries}`);
+
+  console.log(`\n${c.bold}Issues${c.reset}`);
+  for (const issue of data.issues || []) {
+    console.log(`  - ${issue}`);
+  }
+
+  if ((data.unregistered_namespaces || []).length > 0) {
+    console.log(`\n${c.bold}Unregistered Namespaces${c.reset}`);
+    for (const namespace of data.unregistered_namespaces) {
+      console.log(`  - ${namespace}`);
+    }
+  }
+
+  if ((data.namespaces_without_owner || []).length > 0) {
+    console.log(`\n${c.bold}Owner Gaps${c.reset}`);
+    for (const namespace of data.namespaces_without_owner) {
+      console.log(`  - ${namespace}`);
+    }
+  }
+}
+
+async function cmdRetentionSummary() {
+  const data = await get('/api/retention-summary');
+  console.log(`\n${c.bold}Retention Summary${c.reset}\n`);
+  console.log(`  Expired entries:         ${data.expired_entries}`);
+  console.log(`  Stale entries >30d old:  ${data.stale_entries_older_than_30d}`);
+  console.log(`  Stale entries >90d old:  ${data.stale_entries_older_than_90d}`);
+}
+
+async function cmdAuditReport(args: string[]) {
+  let days = 14;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--days' && args[i + 1]) days = parseInt(args[++i], 10);
+  }
+
+  const data = await get(`/api/audit-report?days=${days}`);
+  console.log(`\n${c.bold}Audit Report${c.reset}\n`);
+  console.log(`  Window: ${data.window_days}d`);
+
+  console.log(`\n${c.bold}Operations${c.reset}`);
+  for (const item of data.operations || []) {
+    console.log(`  ${String(item.operation).padEnd(24)} ${String(item.count).padStart(5)}`);
+  }
+
+  console.log(`\n${c.bold}Engineers${c.reset}`);
+  for (const item of data.engineers || []) {
+    console.log(`  ${String(item.engineer).padEnd(24)} ${String(item.count).padStart(5)}`);
+  }
+
+  console.log(`\n${c.bold}Recent Activity${c.reset}`);
+  for (const item of data.recent_activity || []) {
+    const detail = item.query ? ` | ${item.query}` : item.results_count !== null && item.results_count !== undefined ? ` | results: ${item.results_count}` : '';
+    console.log(`  ${item.timestamp} | ${item.operation} | ${item.engineer}${detail}`);
   }
 }
 
@@ -1636,6 +1725,9 @@ ${c.bold}Usage:${c.reset}
   ctx log [--limit N] [--scope tag] [--kind K]  Recent entries chronologically
   ctx namespaces [list|add|rm]                  List or manage namespaces
   ctx governance-summary                        Show namespace and access-level distribution
+  ctx governance-audit                          Show policy gaps and access-governance issues
+  ctx retention-summary                         Show expiry and old-stale retention signals
+  ctx audit-report [--days N]                   Show recent audit activity by operation and engineer
   ctx aliases [add|rm|list]                     Manage scope aliases
   ctx signals [--limit N] [--scope tag]         Voting signal analysis
   ctx observe <note>                            Record a human observation
@@ -1715,6 +1807,15 @@ async function main() {
         break;
       case 'governance-summary':
         await cmdGovernanceSummary();
+        break;
+      case 'governance-audit':
+        await cmdGovernanceAudit();
+        break;
+      case 'retention-summary':
+        await cmdRetentionSummary();
+        break;
+      case 'audit-report':
+        await cmdAuditReport(rest);
         break;
       case 'aliases': case 'alias': case 'a':
         await cmdAliases(rest);

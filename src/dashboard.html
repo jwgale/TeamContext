@@ -724,15 +724,15 @@
     <div class="card-header">
       <div class="card-title">
         <span class="indicator" style="background: var(--accent-cyan)"></span>
-        Pilot Overview
+        Shared Memory Overview
       </div>
       <span class="card-count" id="overview-count">live</span>
     </div>
-    <div class="overview-grid" id="overview-body" aria-label="Pilot overview metrics">
+    <div class="overview-grid" id="overview-body" aria-label="Shared memory overview metrics">
       <div class="overview-stat">
         <div class="overview-label">Loading</div>
         <div class="overview-value">...</div>
-        <div class="overview-detail">Fetching operator state</div>
+        <div class="overview-detail">Fetching shared memory state</div>
       </div>
     </div>
   </div>
@@ -769,189 +769,224 @@
   <div class="card">
     <div class="card-header">
       <div class="card-title">
-        <span class="indicator" style="background: var(--accent-purple)"></span>
-        Agent Activity
-      </div>
-      <span class="card-count" id="agents-count">0</span>
-    </div>
-    <div class="card-body" id="agents-body" role="list" aria-label="Active agents">
-      <div class="empty-state">Loading&hellip;</div>
-    </div>
-  </div>
-
-  <!-- Pilot Actions -->
-  <div class="card">
-    <div class="card-header">
-      <div class="card-title">
         <span class="indicator" style="background: var(--accent-pink)"></span>
-        Pilot Actions
+        Review Needed
       </div>
       <span class="card-count" id="actions-count">0</span>
     </div>
-    <div class="action-list" id="actions-body" role="list" aria-label="Current pilot action queue">
+    <div class="action-list" id="actions-body" role="list" aria-label="Current shared memory review queue">
       <div class="empty-state">Loading&hellip;</div>
     </div>
   </div>
 
-  <div class="card">
-    <div class="card-header">
+  <details class="card full-width">
+    <summary class="card-header" style="cursor: pointer; list-style: none;">
       <div class="card-title">
         <span class="indicator" style="background: var(--accent-amber)"></span>
-        Operator Checklist
+        Support Tooling
       </div>
-      <span class="card-count" id="checklist-count">0</span>
-    </div>
-    <div class="checklist-list" id="checklist-body" role="list" aria-label="Pilot operator checklist">
-      <div class="empty-state">Loading&hellip;</div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-header">
-      <div class="card-title">
-        <span class="indicator" style="background: var(--accent-red)"></span>
-        Backlog Controls
-      </div>
-      <span class="card-count" id="controls-count">0</span>
-    </div>
-    <div class="control-list" id="controls-body" role="list" aria-label="Pilot backlog controls">
-      <div class="empty-state">Loading&hellip;</div>
-    </div>
-  </div>
-
-  <!-- Voting Signals -->
-  <div class="card full-width">
-    <div class="card-header">
-      <div class="card-title">
-        <span class="indicator" style="background: var(--accent-green)"></span>
-        Voting Signals
-      </div>
-      <span class="card-count" id="signals-count">0</span>
-    </div>
-    <div class="card-body" id="signals-body" aria-label="Voting signal analysis">
-      <div class="empty-state">Loading&hellip;</div>
-    </div>
-  </div>
-
-  <div class="card full-width">
-    <div class="card-header">
-      <div class="card-title">
-        <span class="indicator" style="background: var(--accent-blue)"></span>
-        Weekly Snapshot
-      </div>
-      <span class="card-count" id="snapshot-count">preview</span>
-    </div>
-    <div class="snapshot-body">
-      <div class="snapshot-controls">
-        <button class="action-btn" id="snapshot-copy">Copy Markdown</button>
-        <button class="action-btn" id="snapshot-refresh">Refresh Preview</button>
-        <button class="action-btn promote" id="snapshot-record">Record To SCL</button>
-      </div>
-      <div class="snapshot-inputs">
-        <div class="snapshot-field">
-          <label for="snapshot-observations">Operator observations, one line per item</label>
-          <textarea id="snapshot-observations" placeholder="Roadmap context helped onboarding another session&#10;Review queue false positives dropped after pilot-mode filtering"></textarea>
+      <span class="card-count" id="support-count">collapsed</span>
+    </summary>
+    <div class="grid" style="padding: 18px;">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">
+            <span class="indicator" style="background: var(--accent-purple)"></span>
+            Agent Activity
+          </div>
+          <span class="card-count" id="agents-count">0</span>
         </div>
-        <div class="snapshot-field">
-          <label for="snapshot-priorities">Next priorities, one line per item</label>
-          <textarea id="snapshot-priorities" placeholder="Reduce stale-prone historical residue in pilot surfaces&#10;Improve capture quality for multi-repo work"></textarea>
+        <div class="card-body" id="agents-body" role="list" aria-label="Active agents">
+          <div class="empty-state">Loading&hellip;</div>
         </div>
       </div>
-      <div class="snapshot-meta" id="snapshot-meta">Loading preview&hellip;</div>
-      <pre class="snapshot-preview" id="snapshot-preview">Loading&hellip;</pre>
-    </div>
-  </div>
 
-  <div class="card full-width">
-    <div class="card-header">
-      <div class="card-title">
-        <span class="indicator" style="background: var(--accent-purple)"></span>
-        Pilot Evidence
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">
+            <span class="indicator" style="background: var(--accent-amber)"></span>
+            Operator Checklist
+          </div>
+          <span class="card-count" id="checklist-count">0</span>
+        </div>
+        <div class="checklist-list" id="checklist-body" role="list" aria-label="Pilot operator checklist">
+          <div class="empty-state">Loading&hellip;</div>
+        </div>
       </div>
-      <span class="card-count" id="history-count">0</span>
-    </div>
-    <div class="card-body" id="history-body" role="list" aria-label="Recent pilot evidence">
-      <div class="empty-state">Loading&hellip;</div>
-    </div>
-  </div>
 
-  <div class="card full-width">
-    <div class="card-header">
-      <div class="card-title">
-        <span class="indicator" style="background: var(--accent-pink)"></span>
-        Governance Summary
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">
+            <span class="indicator" style="background: var(--accent-red)"></span>
+            Backlog Controls
+          </div>
+          <span class="card-count" id="controls-count">0</span>
+        </div>
+        <div class="control-list" id="controls-body" role="list" aria-label="Pilot backlog controls">
+          <div class="empty-state">Loading&hellip;</div>
+        </div>
       </div>
-      <span class="card-count" id="governance-count">0</span>
-    </div>
-    <div class="card-body" id="governance-body" aria-label="Governance summary">
-      <div class="empty-state">Loading&hellip;</div>
-    </div>
-  </div>
 
-  <div class="card full-width">
-    <div class="card-header">
-      <div class="card-title">
-        <span class="indicator" style="background: var(--accent-cyan)"></span>
-        Pilot Metrics
+      <div class="card full-width">
+        <div class="card-header">
+          <div class="card-title">
+            <span class="indicator" style="background: var(--accent-green)"></span>
+            Voting Signals
+          </div>
+          <span class="card-count" id="signals-count">0</span>
+        </div>
+        <div class="card-body" id="signals-body" aria-label="Voting signal analysis">
+          <div class="empty-state">Loading&hellip;</div>
+        </div>
       </div>
-      <span class="card-count" id="pilot-metrics-count">0</span>
-    </div>
-    <div class="card-body" id="pilot-metrics-body" aria-label="Pilot metrics summary">
-      <div class="empty-state">Loading&hellip;</div>
-    </div>
-  </div>
 
-  <div class="card full-width">
-    <div class="card-header">
-      <div class="card-title">
-        <span class="indicator" style="background: var(--accent-green)"></span>
-        Pilot Trends
+      <div class="card full-width">
+        <div class="card-header">
+          <div class="card-title">
+            <span class="indicator" style="background: var(--accent-blue)"></span>
+            Weekly Snapshot
+          </div>
+          <span class="card-count" id="snapshot-count">preview</span>
+        </div>
+        <div class="snapshot-body">
+          <div class="snapshot-controls">
+            <button class="action-btn" id="snapshot-copy">Copy Markdown</button>
+            <button class="action-btn" id="snapshot-refresh">Refresh Preview</button>
+            <button class="action-btn promote" id="snapshot-record">Record To SCL</button>
+          </div>
+          <div class="snapshot-inputs">
+            <div class="snapshot-field">
+              <label for="snapshot-observations">Operator observations, one line per item</label>
+              <textarea id="snapshot-observations" placeholder="Roadmap context helped onboarding another session&#10;Review queue false positives dropped after pilot-mode filtering"></textarea>
+            </div>
+            <div class="snapshot-field">
+              <label for="snapshot-priorities">Next priorities, one line per item</label>
+              <textarea id="snapshot-priorities" placeholder="Reduce stale-prone historical residue in pilot surfaces&#10;Improve capture quality for multi-repo work"></textarea>
+            </div>
+          </div>
+          <div class="snapshot-meta" id="snapshot-meta">Loading preview&hellip;</div>
+          <pre class="snapshot-preview" id="snapshot-preview">Loading&hellip;</pre>
+        </div>
       </div>
-      <span class="card-count" id="pilot-trends-count">0</span>
-    </div>
-    <div class="card-body" id="pilot-trends-body" aria-label="Pilot trend summary">
-      <div class="empty-state">Loading&hellip;</div>
-    </div>
-  </div>
 
-  <div class="card full-width">
-    <div class="card-header">
-      <div class="card-title">
-        <span class="indicator" style="background: var(--accent-orange)"></span>
-        Team Pilot Summary
+      <div class="card full-width">
+        <div class="card-header">
+          <div class="card-title">
+            <span class="indicator" style="background: var(--accent-purple)"></span>
+            Pilot Evidence
+          </div>
+          <span class="card-count" id="history-count">0</span>
+        </div>
+        <div class="card-body" id="history-body" role="list" aria-label="Recent pilot evidence">
+          <div class="empty-state">Loading&hellip;</div>
+        </div>
       </div>
-      <span class="card-count" id="team-pilot-count">status</span>
-    </div>
-    <div class="card-body" id="team-pilot-body" aria-label="Team pilot summary">
-      <div class="empty-state">Loading&hellip;</div>
-    </div>
-  </div>
 
-  <div class="card full-width">
-    <div class="card-header">
-      <div class="card-title">
-        <span class="indicator" style="background: var(--accent-red)"></span>
-        Pilot Hotspots
+      <div class="card full-width">
+        <div class="card-header">
+          <div class="card-title">
+            <span class="indicator" style="background: var(--accent-pink)"></span>
+            Governance Summary
+          </div>
+          <span class="card-count" id="governance-count">0</span>
+        </div>
+        <div class="card-body" id="governance-body" aria-label="Governance summary">
+          <div class="empty-state">Loading&hellip;</div>
+        </div>
       </div>
-      <span class="card-count" id="pilot-hotspots-count">0</span>
-    </div>
-    <div class="card-body" id="pilot-hotspots-body" aria-label="Pilot hotspot summary">
-      <div class="empty-state">Loading&hellip;</div>
-    </div>
-  </div>
 
-  <div class="card full-width">
-    <div class="card-header">
-      <div class="card-title">
-        <span class="indicator" style="background: var(--accent-yellow)"></span>
-        Cleanup Candidates
+      <div class="card full-width">
+        <div class="card-header">
+          <div class="card-title">
+            <span class="indicator" style="background: var(--accent-amber)"></span>
+            Retention Summary
+          </div>
+          <span class="card-count" id="retention-count">0</span>
+        </div>
+        <div class="card-body" id="retention-body" aria-label="Retention summary">
+          <div class="empty-state">Loading&hellip;</div>
+        </div>
       </div>
-      <span class="card-count" id="cleanup-candidates-count">0</span>
+
+      <div class="card full-width">
+        <div class="card-header">
+          <div class="card-title">
+            <span class="indicator" style="background: var(--accent-cyan)"></span>
+            Audit Activity
+          </div>
+          <span class="card-count" id="audit-count">0</span>
+        </div>
+        <div class="card-body" id="audit-body" aria-label="Audit activity">
+          <div class="empty-state">Loading&hellip;</div>
+        </div>
+      </div>
+
+      <div class="card full-width">
+        <div class="card-header">
+          <div class="card-title">
+            <span class="indicator" style="background: var(--accent-cyan)"></span>
+            Pilot Metrics
+          </div>
+          <span class="card-count" id="pilot-metrics-count">0</span>
+        </div>
+        <div class="card-body" id="pilot-metrics-body" aria-label="Pilot metrics summary">
+          <div class="empty-state">Loading&hellip;</div>
+        </div>
+      </div>
+
+      <div class="card full-width">
+        <div class="card-header">
+          <div class="card-title">
+            <span class="indicator" style="background: var(--accent-green)"></span>
+            Pilot Trends
+          </div>
+          <span class="card-count" id="pilot-trends-count">0</span>
+        </div>
+        <div class="card-body" id="pilot-trends-body" aria-label="Pilot trend summary">
+          <div class="empty-state">Loading&hellip;</div>
+        </div>
+      </div>
+
+      <div class="card full-width">
+        <div class="card-header">
+          <div class="card-title">
+            <span class="indicator" style="background: var(--accent-orange)"></span>
+            Team Pilot Summary
+          </div>
+          <span class="card-count" id="team-pilot-count">status</span>
+        </div>
+        <div class="card-body" id="team-pilot-body" aria-label="Team pilot summary">
+          <div class="empty-state">Loading&hellip;</div>
+        </div>
+      </div>
+
+      <div class="card full-width">
+        <div class="card-header">
+          <div class="card-title">
+            <span class="indicator" style="background: var(--accent-red)"></span>
+            Pilot Hotspots
+          </div>
+          <span class="card-count" id="pilot-hotspots-count">0</span>
+        </div>
+        <div class="card-body" id="pilot-hotspots-body" aria-label="Pilot hotspot summary">
+          <div class="empty-state">Loading&hellip;</div>
+        </div>
+      </div>
+
+      <div class="card full-width">
+        <div class="card-header">
+          <div class="card-title">
+            <span class="indicator" style="background: var(--accent-yellow)"></span>
+            Cleanup Candidates
+          </div>
+          <span class="card-count" id="cleanup-candidates-count">0</span>
+        </div>
+        <div class="card-body" id="cleanup-candidates-body" aria-label="Cleanup candidate summary">
+          <div class="empty-state">Loading&hellip;</div>
+        </div>
+      </div>
     </div>
-    <div class="card-body" id="cleanup-candidates-body" aria-label="Cleanup candidate summary">
-      <div class="empty-state">Loading&hellip;</div>
-    </div>
-  </div>
+  </details>
 
 </div>
 
@@ -1193,15 +1228,14 @@ function renderAgents(entries) {
   }).join('');
 }
 
-function renderOverview(doctor, hygiene, reviewQueue, logEntries, pilotSummary) {
+function renderOverview(doctor, conflictData, reviewQueue, logEntries, pilotSummary) {
   const el = document.getElementById('overview-body');
   const activeAgents = new Set((logEntries || []).map(entry => entry.author).filter(Boolean)).size;
+  const activeScopes = pilotSummary?.active_scopes || 0;
   const reviewItems = (reviewQueue?.items || []).length;
-  const promotable = hygiene?.promotable_entries_active || 0;
-  const staleProne = hygiene?.stale_prone_entries_active || 0;
-  const likelyTest = hygiene?.likely_test_entries_active || 0;
+  const conflictCount = (conflictData?.conflicts || []).length;
   const healthOk = !!doctor?.ok;
-  const latestWeekly = pilotSummary?.latest_weekly_report || null;
+  const recentEntries = (logEntries || []).length;
 
   const stats = [
     {
@@ -1211,28 +1245,22 @@ function renderOverview(doctor, hygiene, reviewQueue, logEntries, pilotSummary) 
       cls: healthOk ? 'overview-ok' : 'overview-bad',
     },
     {
-      label: 'Review Queue',
+      label: 'Recent Context',
+      value: String(recentEntries),
+      detail: 'Recent shared entries in the current working set',
+      cls: 'overview-ok',
+    },
+    {
+      label: 'Review Needed',
       value: String(reviewItems),
       detail: 'Entries currently needing curation',
       cls: reviewItems === 0 ? 'overview-ok' : 'overview-warn',
     },
     {
-      label: 'Promotable',
-      value: String(promotable),
-      detail: 'Candidates for endorsement or promotion',
-      cls: promotable === 0 ? 'overview-ok' : 'overview-warn',
-    },
-    {
-      label: 'Stale-Prone',
-      value: String(staleProne),
-      detail: 'Temporary trace-style entries still active',
-      cls: staleProne === 0 ? 'overview-ok' : 'overview-warn',
-    },
-    {
-      label: 'Test Noise',
-      value: String(likelyTest),
-      detail: 'Likely test/demo records still active',
-      cls: likelyTest === 0 ? 'overview-ok' : 'overview-bad',
+      label: 'Conflicts',
+      value: String(conflictCount),
+      detail: 'Unresolved contradictions or likely duplicates',
+      cls: conflictCount === 0 ? 'overview-ok' : 'overview-warn',
     },
     {
       label: 'Active Authors',
@@ -1241,18 +1269,10 @@ function renderOverview(doctor, hygiene, reviewQueue, logEntries, pilotSummary) 
       cls: 'overview-ok',
     },
     {
-      label: 'Latest Weekly',
-      value: latestWeekly ? `${latestWeekly.age_days}d` : 'none',
-      detail: latestWeekly
-        ? `Most recent recorded weekly report is ${latestWeekly.freshness}`
-        : 'No recorded weekly report yet',
-      cls: !latestWeekly
-        ? 'overview-bad'
-        : latestWeekly.freshness === 'fresh'
-          ? 'overview-ok'
-          : latestWeekly.freshness === 'aging'
-            ? 'overview-warn'
-            : 'overview-bad',
+      label: 'Active Scopes',
+      value: String(activeScopes),
+      detail: 'Scopes active in the recent window',
+      cls: 'overview-ok',
     },
   ];
 
@@ -1612,6 +1632,56 @@ function renderGovernanceSummary(data) {
   ].join('');
 }
 
+function renderGovernanceAudit(data) {
+  const el = document.getElementById('governance-body');
+  const existing = el.innerHTML;
+  const issues = data?.issues || [];
+  const unregistered = data?.unregistered_namespaces || [];
+  const ownerGaps = data?.namespaces_without_owner || [];
+
+  el.innerHTML = existing + [
+    `<div class="entry-card">
+      <div class="entry-title">Governance Audit</div>
+      <div class="entry-meta">Namespaces in use: ${escapeHtml(String(data?.namespaces_in_use ?? 0))} | Registered: ${escapeHtml(String(data?.registered_namespaces ?? 0))} | Default sensitive: ${escapeHtml(String(data?.default_namespace_sensitive_entries ?? 0))}</div>
+      ${issues.length > 0 ? `<ul>${issues.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul>` : '<div class="entry-meta">no issues</div>'}
+    </div>`,
+    unregistered.length > 0
+      ? `<div class="entry-card"><div class="entry-title">Unregistered Namespaces</div><ul>${unregistered.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul></div>`
+      : '',
+    ownerGaps.length > 0
+      ? `<div class="entry-card"><div class="entry-title">Owner Gaps</div><ul>${ownerGaps.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul></div>`
+      : '',
+  ].join('');
+}
+
+function renderRetentionSummary(data) {
+  const el = document.getElementById('retention-body');
+  const count = (data?.expired_entries || 0) + (data?.stale_entries_older_than_30d || 0);
+  document.getElementById('retention-count').textContent = String(count);
+  el.innerHTML = `
+    <div class="entry-card">
+      <div class="entry-title">Retention Signals</div>
+      <div class="entry-meta">Expired entries: ${escapeHtml(String(data?.expired_entries ?? 0))}</div>
+      <div class="entry-meta">Stale entries older than 30d: ${escapeHtml(String(data?.stale_entries_older_than_30d ?? 0))}</div>
+      <div class="entry-meta">Stale entries older than 90d: ${escapeHtml(String(data?.stale_entries_older_than_90d ?? 0))}</div>
+    </div>
+  `;
+}
+
+function renderAuditReport(data) {
+  const el = document.getElementById('audit-body');
+  document.getElementById('audit-count').textContent = String((data?.recent_activity || []).length);
+  const operations = (data?.operations || []).slice(0, 6).map(item => `${item.operation}: ${item.count}`);
+  const engineers = (data?.engineers || []).slice(0, 6).map(item => `${item.engineer}: ${item.count}`);
+  const recent = (data?.recent_activity || []).slice(0, 8);
+
+  el.innerHTML = [
+    `<div class="entry-card"><div class="entry-title">Operations</div>${operations.length ? `<ul>${operations.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul>` : '<div class="entry-meta">none</div>'}</div>`,
+    `<div class="entry-card"><div class="entry-title">Engineers</div>${engineers.length ? `<ul>${engineers.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul>` : '<div class="entry-meta">none</div>'}</div>`,
+    `<div class="entry-card"><div class="entry-title">Recent Activity</div>${recent.length ? recent.map(item => `<div class="action-item"><div class="action-summary">${escapeHtml(item.operation)} by ${escapeHtml(item.engineer)}</div><div class="action-meta"><span>${escapeHtml(item.timestamp)}</span>${item.query ? `<span>${escapeHtml(item.query)}</span>` : ''}${item.results_count !== null && item.results_count !== undefined ? `<span>results: ${escapeHtml(String(item.results_count))}</span>` : ''}</div></div>`).join('') : '<div class="entry-meta">none</div>'}</div>`,
+  ].join('');
+}
+
 function collectSnapshotInputs() {
   const observations = (document.getElementById('snapshot-observations').value || '')
     .split('\n')
@@ -1635,7 +1705,7 @@ function collectSnapshotInputs() {
 async function refresh() {
   try {
     const since = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
-    const [logData, conflictData, signalData, doctorData, hygieneData, reviewQueueData, checklistData, snapshotData, historyData, pilotSummaryData, governanceData, pilotMetricsData, pilotTrendsData, teamPilotSummaryData, pilotHotspotsData, cleanupCandidatesData] = await Promise.all([
+    const [logData, conflictData, signalData, doctorData, hygieneData, reviewQueueData, checklistData, snapshotData, historyData, pilotSummaryData, governanceData, governanceAuditData, retentionData, auditData, pilotMetricsData, pilotTrendsData, teamPilotSummaryData, pilotHotspotsData, cleanupCandidatesData] = await Promise.all([
       fetchJson('/api/log?limit=15'),
       fetchJson('/api/conflicts'),
       fetchJson('/api/signals?limit=15'),
@@ -1647,6 +1717,9 @@ async function refresh() {
       fetchJson('/api/pilot-history?limit=8'),
       fetchJson('/api/pilot-summary'),
       fetchJson('/api/governance-summary'),
+      fetchJson('/api/governance-audit'),
+      fetchJson('/api/retention-summary'),
+      fetchJson('/api/audit-report?days=14'),
       fetchJson('/api/pilot-metrics'),
       fetchJson('/api/pilot-trends'),
       fetchJson('/api/team-pilot-summary'),
@@ -1654,13 +1727,16 @@ async function refresh() {
       fetchJson('/api/pilot-cleanup-candidates'),
     ]);
 
-    renderOverview(doctorData, hygieneData, reviewQueueData, logData.entries || [], pilotSummaryData);
+    renderOverview(doctorData, conflictData, reviewQueueData, logData.entries || [], pilotSummaryData);
     renderPilotActions(reviewQueueData);
     renderChecklist(checklistData);
     renderBacklogControls(hygieneData);
     renderWeeklySnapshot(snapshotData);
     renderPilotHistory(historyData);
     renderGovernanceSummary(governanceData);
+    renderGovernanceAudit(governanceAuditData);
+    renderRetentionSummary(retentionData);
+    renderAuditReport(auditData);
     renderPilotMetrics(pilotMetricsData);
     renderPilotTrends(pilotTrendsData);
     renderTeamPilotSummary(teamPilotSummaryData);

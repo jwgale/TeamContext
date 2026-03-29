@@ -102,6 +102,14 @@ export interface ReviewQueueItem {
   policy_rationale: string;
 }
 
+export interface NamespaceRegistryEntry {
+  namespace: string;
+  description: string | null;
+  owner: string | null;
+  default_access: AccessLevel | null;
+  max_access: AccessLevel | null;
+}
+
 // --- Scope normalization (DB-backed with in-memory cache) ---
 
 // Seed aliases — loaded into DB on first run, then DB is authoritative
@@ -146,6 +154,53 @@ function allowedAccessLevels(accessMax?: AccessLevel): AccessLevel[] {
   const order: AccessLevel[] = ['public', 'internal', 'confidential', 'restricted'];
   const idx = accessMax ? order.indexOf(accessMax) : order.indexOf('internal');
   return order.slice(0, idx >= 0 ? idx + 1 : 2);
+}
+
+function accessRank(access: AccessLevel): number {
+  return ['public', 'internal', 'confidential', 'restricted'].indexOf(access);
+}
+
+async function getNamespaceRegistryEntry(namespace: string): Promise<NamespaceRegistryEntry | null> {
+  const db = await getDbImpl();
+  const normalized = normalizeNamespace(namespace);
+  const [rows] = await db.query<[any[]]>(
+    `SELECT * FROM namespace_registry WHERE namespace = $namespace`,
+    { namespace: normalized }
+  );
+  const row = rows?.[0];
+  if (!row) return null;
+  return {
+    namespace: normalizeNamespace(row.namespace),
+    description: row.description || null,
+    owner: row.owner || null,
+    default_access: (row.default_access as AccessLevel | null) || null,
+    max_access: (row.max_access as AccessLevel | null) || null,
+  };
+}
+
+async function resolveNamespaceAccessPolicy(namespace: string, requestedAccess?: AccessLevel): Promise<AccessLevel> {
+  const normalized = normalizeNamespace(namespace);
+
+  if (normalized === 'default') {
+    const access = requestedAccess || 'internal';
+    if (accessRank(access) > accessRank('internal')) {
+      throw new Error('confidential or restricted entries must use a registered non-default namespace');
+    }
+    return access;
+  }
+
+  const policy = await getNamespaceRegistryEntry(normalized);
+  if (!policy) {
+    throw new Error(`namespace "${normalized}" must be registered before use`);
+  }
+
+  const resolvedAccess = requestedAccess || policy.default_access || 'internal';
+  const maxAccess = policy.max_access || 'restricted';
+  if (accessRank(resolvedAccess) > accessRank(maxAccess)) {
+    throw new Error(`access level "${resolvedAccess}" exceeds namespace policy max_access "${maxAccess}"`);
+  }
+
+  return resolvedAccess;
 }
 
 function normalizeAliasToken(token: string): string {
@@ -678,6 +733,7 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
   const summary = generateSummary(input.content, resolvedSource);
   const namespace = normalizeNamespace(input.namespace);
   const normalizedScope = normalizeScope(input.scope || []);
+  const accessLevel = await resolveNamespaceAccessPolicy(namespace, input.access);
 
   // --- L0 scope uniqueness enforcement ---
   // Stateright model checker proved that without this guard, two agents can
@@ -741,7 +797,7 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
       ingested_at: new DateTime(now),
       scope: normalizedScope,
       namespace,
-      access_level: input.access || 'internal',
+      access_level: accessLevel,
     }
   );
   incrementCounter('records_created');
@@ -1568,7 +1624,12 @@ export async function listNamespaces(): Promise<Array<{ namespace: string; count
     .sort((a, b) => b.count - a.count || a.namespace.localeCompare(b.namespace));
 }
 
-export async function addNamespace(namespace: string, description?: string, owner?: string): Promise<void> {
+export async function addNamespace(
+  namespace: string,
+  description?: string,
+  owner?: string,
+  policy?: { default_access?: AccessLevel; max_access?: AccessLevel }
+): Promise<void> {
   const db = await getDbImpl();
   const normalized = normalizeNamespace(namespace);
   const [existing] = await db.query<[any[]]>(
@@ -1578,13 +1639,26 @@ export async function addNamespace(namespace: string, description?: string, owne
 
   if (existing && existing.length > 0) {
     await db.query(
-      `UPDATE namespace_registry SET description = $description, owner = $owner WHERE namespace = $namespace`,
-      { namespace: normalized, description: description || null, owner: owner || null }
+      `UPDATE namespace_registry SET description = $description, owner = $owner, default_access = $default_access, max_access = $max_access WHERE namespace = $namespace`,
+      {
+        namespace: normalized,
+        description: description || null,
+        owner: owner || null,
+        default_access: policy?.default_access || null,
+        max_access: policy?.max_access || null,
+      }
     );
   } else {
     await db.query(
-      `CREATE namespace_registry SET namespace = $namespace, description = $description, owner = $owner, created_at = $now`,
-      { namespace: normalized, description: description || null, owner: owner || null, now: new DateTime(new Date().toISOString()) }
+      `CREATE namespace_registry SET namespace = $namespace, description = $description, owner = $owner, default_access = $default_access, max_access = $max_access, created_at = $now`,
+      {
+        namespace: normalized,
+        description: description || null,
+        owner: owner || null,
+        default_access: policy?.default_access || null,
+        max_access: policy?.max_access || null,
+        now: new DateTime(new Date().toISOString()),
+      }
     );
   }
 }
@@ -1592,19 +1666,27 @@ export async function addNamespace(namespace: string, description?: string, owne
 export async function removeNamespace(namespace: string): Promise<boolean> {
   const db = await getDbImpl();
   const normalized = normalizeNamespace(namespace);
+  if (normalized === 'default') return false;
+  const [inUseRows] = await db.query<[Array<{ count?: number }> ]>(
+    `SELECT count() AS count FROM context_node WHERE namespace = $namespace GROUP ALL`,
+    { namespace: normalized }
+  );
+  if ((inUseRows?.[0]?.count || 0) > 0) return false;
   await db.query(`DELETE FROM namespace_registry WHERE namespace = $namespace`, { namespace: normalized });
   return true;
 }
 
-export async function listNamespaceRegistry(): Promise<Array<{ namespace: string; description: string | null; owner: string | null }>> {
+export async function listNamespaceRegistry(): Promise<NamespaceRegistryEntry[]> {
   const db = await getDbImpl();
   const [rows] = await db.query<[any[]]>(
-    `SELECT namespace, description, owner FROM namespace_registry ORDER BY namespace`
+    `SELECT namespace, description, owner, default_access, max_access FROM namespace_registry ORDER BY namespace`
   );
   return (rows || []).map(row => ({
     namespace: normalizeNamespace(row.namespace),
     description: row.description || null,
     owner: row.owner || null,
+    default_access: (row.default_access as AccessLevel | null) || null,
+    max_access: (row.max_access as AccessLevel | null) || null,
   }));
 }
 

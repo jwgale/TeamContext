@@ -8,6 +8,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { createServer, IncomingMessage, ServerResponse } from 'http';
 import { z } from 'zod';
 import { getDb, initSchema } from './db.js';
+import { DateTime } from 'surrealdb';
 import {
   recordContext,
   queryContext,
@@ -112,11 +113,20 @@ async function runDoctor(): Promise<{
 async function runGovernanceSummary(): Promise<{
   ok: boolean;
   namespaces: Array<{ namespace: string; count: number }>;
+  namespace_roots: Array<{ root: string; namespaces: number; entries: number }>;
+  registry: Array<{
+    namespace: string;
+    description: string | null;
+    owner: string | null;
+    default_access: AccessLevel | null;
+    max_access: AccessLevel | null;
+  }>;
   access_levels: Array<{ access_level: string; count: number }>;
   namespace_access_matrix: Array<{ namespace: string; access_level: string; count: number }>;
 }> {
   const db = await getDb();
   const namespaces = await listNamespaces();
+  const registry = await listNamespaceRegistry();
 
   const [accessRows] = await db.query<[Array<{ access_level?: string; count?: number }> ]>(
     `SELECT access_level, count() AS count FROM context_node GROUP BY access_level ORDER BY count DESC`
@@ -132,9 +142,28 @@ async function runGovernanceSummary(): Promise<{
     mergedMatrix.set(key, (mergedMatrix.get(key) || 0) + (row.count || 0));
   }
 
+  const rootCounts = new Map<string, { namespaces: Set<string>; entries: number }>();
+  for (const item of namespaces) {
+    const root = item.namespace.split(':')[0] || 'default';
+    const existing = rootCounts.get(root) || { namespaces: new Set<string>(), entries: 0 };
+    existing.namespaces.add(item.namespace);
+    existing.entries += item.count;
+    rootCounts.set(root, existing);
+  }
+  for (const item of registry) {
+    const root = item.namespace.split(':')[0] || 'default';
+    const existing = rootCounts.get(root) || { namespaces: new Set<string>(), entries: 0 };
+    existing.namespaces.add(item.namespace);
+    rootCounts.set(root, existing);
+  }
+
   return {
     ok: true,
     namespaces,
+    namespace_roots: [...rootCounts.entries()]
+      .map(([root, info]) => ({ root, namespaces: info.namespaces.size, entries: info.entries }))
+      .sort((a, b) => b.entries - a.entries || a.root.localeCompare(b.root)),
+    registry,
     access_levels: (accessRows || []).map(row => ({
       access_level: row.access_level || 'internal',
       count: row.count || 0,
@@ -143,6 +172,120 @@ async function runGovernanceSummary(): Promise<{
       const [namespace, access_level] = key.split('::');
       return { namespace, access_level, count };
     }),
+  };
+}
+
+async function runGovernanceAudit(): Promise<{
+  ok: boolean;
+  generated_at: string;
+  issues: string[];
+  namespaces_in_use: number;
+  registered_namespaces: number;
+  unregistered_namespaces: string[];
+  namespaces_without_owner: string[];
+  default_namespace_sensitive_entries: number;
+}> {
+  const db = await getDb();
+  const namespaces = await listNamespaces();
+  const registry = await listNamespaceRegistry();
+  const registered = new Set(registry.map(item => item.namespace));
+  const unregistered = namespaces
+    .map(item => item.namespace)
+    .filter(namespace => namespace !== 'default' && !registered.has(namespace));
+  const namespacesWithoutOwner = registry.filter(item => !item.owner).map(item => item.namespace);
+  const [rows] = await db.query<[Array<{ count?: number }> ]>(
+    `SELECT count() AS count FROM context_node WHERE namespace = 'default' AND access_level IN ['confidential', 'restricted'] GROUP ALL`
+  );
+  const defaultSensitive = rows?.[0]?.count || 0;
+
+  const issues: string[] = [];
+  if (unregistered.length > 0) issues.push(`${unregistered.length} namespace(s) are in use without a registry policy`);
+  if (namespacesWithoutOwner.length > 0) issues.push(`${namespacesWithoutOwner.length} registered namespace(s) do not have an owner`);
+  if (defaultSensitive > 0) issues.push(`${defaultSensitive} confidential or restricted entr${defaultSensitive === 1 ? 'y is' : 'ies are'} stored in the default namespace`);
+  if (issues.length === 0) issues.push('No governance issues detected in current namespace and access policy checks');
+
+  return {
+    ok: true,
+    generated_at: new Date().toISOString(),
+    issues,
+    namespaces_in_use: namespaces.length,
+    registered_namespaces: registry.length,
+    unregistered_namespaces: unregistered,
+    namespaces_without_owner: namespacesWithoutOwner,
+    default_namespace_sensitive_entries: defaultSensitive,
+  };
+}
+
+async function runRetentionSummary(): Promise<{
+  ok: boolean;
+  generated_at: string;
+  expired_entries: number;
+  stale_entries_older_than_30d: number;
+  stale_entries_older_than_90d: number;
+}> {
+  const db = await getDb();
+  const now = new DateTime(new Date().toISOString());
+  const cutoff30 = new DateTime(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString());
+  const cutoff90 = new DateTime(new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString());
+
+  const [expiredRows] = await db.query<[Array<{ count?: number }> ]>(
+    `SELECT count() AS count FROM context_node WHERE expiry != NONE AND expiry <= $now GROUP ALL`,
+    { now }
+  );
+  const [stale30Rows] = await db.query<[Array<{ count?: number }> ]>(
+    `SELECT count() AS count FROM context_node WHERE trust = 'stale' AND occurred_at <= $cutoff GROUP ALL`,
+    { cutoff: cutoff30 }
+  );
+  const [stale90Rows] = await db.query<[Array<{ count?: number }> ]>(
+    `SELECT count() AS count FROM context_node WHERE trust = 'stale' AND occurred_at <= $cutoff GROUP ALL`,
+    { cutoff: cutoff90 }
+  );
+
+  return {
+    ok: true,
+    generated_at: new Date().toISOString(),
+    expired_entries: expiredRows?.[0]?.count || 0,
+    stale_entries_older_than_30d: stale30Rows?.[0]?.count || 0,
+    stale_entries_older_than_90d: stale90Rows?.[0]?.count || 0,
+  };
+}
+
+async function runAuditReport(days = 14): Promise<{
+  ok: boolean;
+  generated_at: string;
+  window_days: number;
+  operations: Array<{ operation: string; count: number }>;
+  engineers: Array<{ engineer: string; count: number }>;
+  recent_activity: Array<{ timestamp: string; operation: string; engineer: string; query?: string | null; results_count?: number | null }>;
+}> {
+  const db = await getDb();
+  const since = new DateTime(new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString());
+  const [operationRows] = await db.query<[Array<{ operation?: string; count?: number }> ]>(
+    `SELECT operation, count() AS count FROM audit_log WHERE timestamp >= $since GROUP BY operation ORDER BY count DESC`,
+    { since }
+  );
+  const [engineerRows] = await db.query<[Array<{ engineer?: string; count?: number }> ]>(
+    `SELECT engineer, count() AS count FROM audit_log WHERE timestamp >= $since GROUP BY engineer ORDER BY count DESC`,
+    { since }
+  );
+  const [recentRows] = await db.query<[Array<{ timestamp?: string; operation?: string; engineer?: string; query?: string | null; results_count?: number | null }> ]>(
+    `SELECT timestamp, operation, engineer, query, results_count FROM audit_log WHERE timestamp >= $since ORDER BY timestamp DESC LIMIT 20`,
+    { since }
+  );
+
+  return {
+    ok: true,
+    generated_at: new Date().toISOString(),
+    window_days: days,
+    operations: (operationRows || []).map(row => ({ operation: row.operation || 'unknown', count: row.count || 0 })),
+    engineers: (engineerRows || []).map(row => ({ engineer: row.engineer || 'unknown', count: row.count || 0 })),
+    recent_activity: (recentRows || []).map(row => ({
+      timestamp: row.timestamp || '',
+      operation: row.operation || 'unknown',
+      engineer: row.engineer || 'unknown',
+      query: row.query || null,
+      results_count: row.results_count ?? null,
+    })),
   };
 }
 
@@ -1388,7 +1531,10 @@ async function main() {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: true }));
           } else if (req.url === '/api/namespaces') {
-            await addNamespace(payload.namespace, payload.description, payload.owner);
+            await addNamespace(payload.namespace, payload.description, payload.owner, {
+              default_access: typeof payload.default_access === 'string' ? payload.default_access as AccessLevel : undefined,
+              max_access: typeof payload.max_access === 'string' ? payload.max_access as AccessLevel : undefined,
+            });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: true }));
           } else if (req.url === '/api/admin/stale') {
@@ -1604,6 +1750,19 @@ async function main() {
             res.end(JSON.stringify({ ok: true, namespaces, registry }));
           } else if (url.pathname === '/api/governance-summary') {
             const report = await runGovernanceSummary();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(report));
+          } else if (url.pathname === '/api/governance-audit') {
+            const report = await runGovernanceAudit();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(report));
+          } else if (url.pathname === '/api/retention-summary') {
+            const report = await runRetentionSummary();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(report));
+          } else if (url.pathname === '/api/audit-report') {
+            const days = parseInt(url.searchParams.get('days') || '14', 10);
+            const report = await runAuditReport(days);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify(report));
           } else if (url.pathname === '/api/aliases') {

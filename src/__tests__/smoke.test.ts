@@ -76,9 +76,14 @@ test('server smoke endpoints are reachable', async () => {
         namespace: 'smoke-test',
         description: 'Smoke test namespace',
         owner: 'smoke-test',
+        default_access: 'internal',
+        max_access: 'confidential',
       }),
     });
     const governanceSummaryResPromise = fetch(`${BASE_URL}/api/governance-summary`);
+    const governanceAuditResPromise = fetch(`${BASE_URL}/api/governance-audit`);
+    const retentionSummaryResPromise = fetch(`${BASE_URL}/api/retention-summary`);
+    const auditReportResPromise = fetch(`${BASE_URL}/api/audit-report?days=14`);
     const pilotWeeklyReportResPromise = fetch(`${BASE_URL}/api/pilot-weekly-report?week=test-week&scope=shared-context-layer`);
     const pilotWeeklyRenderResPromise = fetch(`${BASE_URL}/api/pilot-weekly-report/render`, {
       method: 'POST',
@@ -121,8 +126,19 @@ test('server smoke endpoints are reachable', async () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
     });
+    const restrictedDefaultRecordResPromise = fetch(`${BASE_URL}/api/record`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        author: 'smoke-test',
+        kind: 'decision',
+        source: 'manual',
+        access: 'restricted',
+        content: 'Restricted write should not be allowed in default namespace.',
+      }),
+    });
 
-    const [healthRes, doctorRes, metricsRes, hygieneRes, queryRes, durableQueryRes, resummarizeRes, reviewQueueRes, pilotSummaryRes, pilotChecklistRes, pilotHistoryRes, pilotMetricsRes, pilotTrendsRes, teamPilotSummaryRes, pilotHotspotsRes, pilotCleanupCandidatesRes, pilotOperatorDigestRes, pilotSignalsRes, pilotRetrospectiveRes, namespacesRes, addNamespaceRes, governanceSummaryRes, pilotWeeklyReportRes, pilotWeeklyRenderRes, pilotWeeklyRecordRes, pilotObservationRes, reviewActionRes, promoteAdminRes] = await Promise.all([
+    const [healthRes, doctorRes, metricsRes, hygieneRes, queryRes, durableQueryRes, resummarizeRes, reviewQueueRes, pilotSummaryRes, pilotChecklistRes, pilotHistoryRes, pilotMetricsRes, pilotTrendsRes, teamPilotSummaryRes, pilotHotspotsRes, pilotCleanupCandidatesRes, pilotOperatorDigestRes, pilotSignalsRes, pilotRetrospectiveRes, namespacesRes, addNamespaceRes, governanceSummaryRes, governanceAuditRes, retentionSummaryRes, auditReportRes, pilotWeeklyReportRes, pilotWeeklyRenderRes, pilotWeeklyRecordRes, pilotObservationRes, reviewActionRes, promoteAdminRes, restrictedDefaultRecordRes] = await Promise.all([
       fetch(`${BASE_URL}/health`),
       fetch(`${BASE_URL}/api/doctor`),
       fetch(`${BASE_URL}/api/metrics`),
@@ -145,12 +161,16 @@ test('server smoke endpoints are reachable', async () => {
       namespacesResPromise,
       addNamespaceResPromise,
       governanceSummaryResPromise,
+      governanceAuditResPromise,
+      retentionSummaryResPromise,
+      auditReportResPromise,
       pilotWeeklyReportResPromise,
       pilotWeeklyRenderResPromise,
       pilotWeeklyRecordResPromise,
       pilotObservationResPromise,
       reviewActionResPromise,
       promoteAdminResPromise,
+      restrictedDefaultRecordResPromise,
     ]);
 
     assert.equal(healthRes.status, 200);
@@ -175,12 +195,16 @@ test('server smoke endpoints are reachable', async () => {
     assert.equal(namespacesRes.status, 200);
     assert.equal(addNamespaceRes.status, 200);
     assert.equal(governanceSummaryRes.status, 200);
+    assert.equal(governanceAuditRes.status, 200);
+    assert.equal(retentionSummaryRes.status, 200);
+    assert.equal(auditReportRes.status, 200);
     assert.equal(pilotWeeklyReportRes.status, 200);
     assert.equal(pilotWeeklyRenderRes.status, 200);
     assert.equal(pilotWeeklyRecordRes.status, 200);
     assert.equal(pilotObservationRes.status, 200);
     assert.equal(reviewActionRes.status, 400);
     assert.equal(promoteAdminRes.status, 400);
+    assert.equal(restrictedDefaultRecordRes.status, 500);
 
     const health = await healthRes.json() as { status: string; version: string };
     const doctor = await doctorRes.json() as { ok: boolean; checks: { db: { ok: boolean }; ollama: { ok: boolean } } };
@@ -285,8 +309,29 @@ test('server smoke endpoints are reachable', async () => {
     const governanceSummary = await governanceSummaryRes.json() as {
       ok: boolean;
       namespaces: Array<{ namespace: string; count: number }>;
+      namespace_roots: Array<{ root: string; namespaces: number; entries: number }>;
+      registry: Array<{ namespace: string; owner: string | null; default_access: string | null; max_access: string | null }>;
       access_levels: Array<{ access_level: string; count: number }>;
       namespace_access_matrix: Array<{ namespace: string; access_level: string; count: number }>;
+    };
+    const governanceAudit = await governanceAuditRes.json() as {
+      ok: boolean;
+      issues: string[];
+      namespaces_in_use: number;
+      registered_namespaces: number;
+    };
+    const retentionSummary = await retentionSummaryRes.json() as {
+      ok: boolean;
+      expired_entries: number;
+      stale_entries_older_than_30d: number;
+      stale_entries_older_than_90d: number;
+    };
+    const auditReport = await auditReportRes.json() as {
+      ok: boolean;
+      window_days: number;
+      operations: Array<{ operation: string; count: number }>;
+      engineers: Array<{ engineer: string; count: number }>;
+      recent_activity: Array<{ timestamp: string; operation: string; engineer: string }>;
     };
     const pilotWeeklyReport = await pilotWeeklyReportRes.json() as {
       ok: boolean;
@@ -390,9 +435,24 @@ test('server smoke endpoints are reachable', async () => {
     assert.ok(Array.isArray(namespaces.namespaces));
     assert.ok(Array.isArray(namespaces.registry));
     assert.ok(Array.isArray(governanceSummary.namespaces));
+    assert.ok(Array.isArray(governanceSummary.namespace_roots));
+    assert.ok(Array.isArray(governanceSummary.registry));
     assert.ok(Array.isArray(governanceSummary.access_levels));
     assert.ok(Array.isArray(governanceSummary.namespace_access_matrix));
     assert.ok(governanceSummary.namespaces.some(item => item.namespace === 'default'));
+    assert.equal(governanceAudit.ok, true);
+    assert.ok(Array.isArray(governanceAudit.issues));
+    assert.ok(typeof governanceAudit.namespaces_in_use === 'number');
+    assert.ok(typeof governanceAudit.registered_namespaces === 'number');
+    assert.equal(retentionSummary.ok, true);
+    assert.ok(typeof retentionSummary.expired_entries === 'number');
+    assert.ok(typeof retentionSummary.stale_entries_older_than_30d === 'number');
+    assert.ok(typeof retentionSummary.stale_entries_older_than_90d === 'number');
+    assert.equal(auditReport.ok, true);
+    assert.ok(typeof auditReport.window_days === 'number');
+    assert.ok(Array.isArray(auditReport.operations));
+    assert.ok(Array.isArray(auditReport.engineers));
+    assert.ok(Array.isArray(auditReport.recent_activity));
     assert.equal(pilotWeeklyReport.week, 'test-week');
     assert.equal(pilotWeeklyReport.scope, 'shared-context-layer');
     assert.match(pilotWeeklyReport.content, /Pilot weekly report for test-week/);
@@ -441,10 +501,11 @@ test('server smoke endpoints are reachable', async () => {
     assert.equal(namespacesAfterAddRes.status, 200);
     const namespacesAfterAdd = await namespacesAfterAddRes.json() as {
       ok: boolean;
-      registry: Array<{ namespace: string }>;
+      registry: Array<{ namespace: string; default_access: string | null; max_access: string | null }>;
     };
     assert.equal(namespacesAfterAdd.ok, true);
     assert.ok(namespacesAfterAdd.registry.some(item => item.namespace === 'smoke-test'));
+    assert.ok(namespacesAfterAdd.registry.some(item => item.namespace === 'smoke-test' && item.default_access === 'internal' && item.max_access === 'confidential'));
 
     const deleteNamespaceRes = await fetch(`${BASE_URL}/api/namespaces?namespace=smoke-test`, {
       method: 'DELETE',

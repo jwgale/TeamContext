@@ -43,7 +43,6 @@ Avoid scaling the pilot before you have evidence that the current loop is useful
 
 - confirm service health
 - confirm hooks are installed in the participating repos
-- confirm dashboard and CLI surfaces are reachable
 - record the week’s intended focus
 
 ### During the week
@@ -55,12 +54,7 @@ Avoid scaling the pilot before you have evidence that the current loop is useful
 
 ### End of week
 
-- run `pilot-report`
-- run `pilot-metrics`
-- run `pilot-trends`
-- run `team-pilot-summary`
-- run `pilot-hotspots`
-- review backlog controls
+- run a focused memory-quality review
 - record the weekly snapshot into SCL
 - write down what concretely improved, failed, or stayed noisy
 
@@ -83,7 +77,7 @@ The system should be judged by examples, not just counters.
 
 ## 5. Metrics That Matter
 
-Use the existing pilot surfaces, but interpret them carefully.
+Use the existing pilot surfaces carefully. They are support tooling, not the product itself.
 
 ### Positive signals
 
@@ -112,22 +106,16 @@ Use the existing pilot surfaces, but interpret them carefully.
 
 ```bash
 node dist/cli.js doctor
-node dist/cli.js pilot-report
-node dist/cli.js pilot-checklist
-node dist/cli.js pilot-metrics
-node dist/cli.js pilot-trends
-node dist/cli.js team-pilot-summary
-node dist/cli.js pilot-hotspots
-node dist/cli.js pilot-cleanup-candidates
-node dist/cli.js pilot-operator-digest
-node dist/cli.js pilot-signals
-node dist/cli.js pilot-retrospective --scope shared-context-layer
+node dist/cli.js query "shared context" --mode durable --limit 5 --explain
+node dist/cli.js status --namespace default
 node dist/cli.js review-queue --limit 10 --pilot-mode --exclude-sources git_commit
 node dist/cli.js hygiene
+node dist/cli.js pilot-signals
+node dist/cli.js pilot-retrospective --scope shared-context-layer
 node dist/cli.js pilot-weekly-report --week current-week --record
 ```
 
-The dashboard should be used alongside the CLI, not as a replacement for all operator judgment.
+The dashboard is optional human telemetry. It should not define the pilot or replace direct judgment about whether shared memory is actually helping agents collaborate.
 
 ---
 

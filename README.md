@@ -1,17 +1,38 @@
 # TeamContext — Shared Context Layer
 
-Shared Context Layer (SCL) is a local-first memory and coordination substrate for teams building with coding agents. It is not a note app and not a generic vector store. Its purpose is to capture durable engineering knowledge as work happens, distribute the right context to agents and humans, and provide explicit trust, lifecycle, and cleanup workflows around that memory.
+Shared Context Layer (SCL) is a local-first memory and coordination substrate for teams building with coding agents. It is not a note app, not a dashboard product, and not a generic vector store. Its purpose is to help agents share durable engineering context so later sessions can start faster, avoid repeated investigation, and produce better software.
 
-## What SCL Does
+## Core Thesis
 
-SCL is designed to help a small team or pilot group:
+The product-level job of SCL is narrow:
 
-- record architecture, decisions, conventions, gotchas, and active work
-- initialize new agent sessions with relevant shared context
-- distinguish durable context from review-only or stale-prone traces
-- surface conflicts, contradictions, and noisy records
-- curate memory over time through promotion, staling, and superseding
-- give operators enough visibility to trust or correct the system
+- give agents a shared write path for durable findings
+- give agents a shared read path for relevant prior context
+- make shared memory scoped, trustworthy, and updatable
+- reduce contradictory work, duplicated investigation, and lost decisions
+
+Everything else in this repository should justify itself by improving one of those loops. Dashboard surfaces, pilot reports, hygiene views, and governance reporting are support tooling, not the core product.
+
+## Core Capabilities
+
+The essential SCL capabilities are:
+
+- `context_record`
+- `context_query`
+- `context_init`
+- `context_update`
+- typed context with `kind`, `tier`, `trust`, `scope`, `namespace`, and `access`
+- workflow-native capture from commits, artifacts, review summaries, and session summaries
+- stale, supersede, and conflict handling
+
+## Support Tooling
+
+These exist to keep the memory substrate trustworthy, but they are not the main product:
+
+- hygiene and review queues
+- governance and retention reporting
+- audit and operator visibility
+- the dashboard and pilot-specific reporting
 
 ## Current Stage
 
@@ -32,7 +53,8 @@ See [TEAM-PILOT.md](./TEAM-PILOT.md) for the multi-user execution guide.
 - TypeScript MCP/REST server
 - SurrealDB for document, graph, and vector-backed storage
 - Ollama with `mxbai-embed-large` for local embeddings
-- CLI and dashboard for operators
+- CLI for operators and maintenance
+- optional dashboard for human telemetry
 
 ## Quick Start
 
@@ -78,78 +100,49 @@ Claude Code:
 
 Codex uses the same MCP endpoint in `~/.codex/config.toml`.
 
-## Operator Checks
+## Minimal Validation
 
-These are the fastest sanity checks after startup:
+These are the checks that matter most for the core shared-memory loop:
 
 ```bash
 npm run build
 node dist/cli.js doctor
-node dist/cli.js pilot-report
-node dist/cli.js pilot-checklist
-node dist/cli.js pilot-history --limit 8
-node dist/cli.js pilot-metrics
-node dist/cli.js pilot-trends
-node dist/cli.js team-pilot-summary
-node dist/cli.js pilot-hotspots
-node dist/cli.js pilot-cleanup-candidates
-node dist/cli.js pilot-operator-digest
-node dist/cli.js pilot-signals
-node dist/cli.js pilot-retrospective --scope shared-context-layer
-node dist/cli.js pilot-weekly-report --week week-1
-node dist/cli.js hygiene
+node dist/cli.js query "shared context" --mode durable --limit 5 --explain
+node dist/cli.js status --namespace default
 node dist/cli.js review-queue --limit 10
 ```
 
 Useful URLs:
 
 - `http://127.0.0.1:3100/health`
-- `http://127.0.0.1:3100/dashboard`
 - `http://127.0.0.1:3100/api/doctor`
-- `http://127.0.0.1:3100/api/hygiene`
 
-## CLI Workflows
+The dashboard at `http://127.0.0.1:3100/dashboard` is optional human telemetry, not part of the required agent collaboration loop.
 
-The CLI remains the primary operator surface during the pilot, but the dashboard now exposes the same top-level pilot state with:
+## Core Workflows
 
-- Pilot Overview
-- Pilot Actions
-- Operator Checklist
-- Weekly Snapshot preview
-- Pilot Evidence
-- Pilot Metrics
-- Pilot Trends
-- Team Pilot Summary
-- Pilot Hotspots
-- Cleanup Candidates
-- Pilot Signals
+These are the workflows that most directly improve agent coding effectiveness:
 
 Examples:
 
 ```bash
-# Query durable context with explanations
+# Query durable shared context with explanations
 node dist/cli.js query "shared context" --mode durable --limit 5 --explain
 
-# Show the current pilot checklist
-node dist/cli.js pilot-checklist
+# Initialize a new work session by reading current shared state
+node dist/cli.js status --namespace default
 
-# Show recent pilot evidence
-node dist/cli.js pilot-history --limit 8
-
-# Show pilot evidence and usage metrics
-node dist/cli.js pilot-metrics
-
-# Review entries that still need curation
+# Review entries that still need curation or cleanup
 node dist/cli.js review-queue --limit 10
 
 # Show only promotable items
 node dist/cli.js review-queue --policies promotable --actions promote
 
-# Preview stale-prone cleanup
-node dist/cli.js cleanup-stale-prone
+# Record a durable artifact
+node dist/cli.js ingest-artifact ROADMAP.md --dry-run
 
-# Preview promotable candidates
-node dist/cli.js promote-candidates --scope shared-context-layer --limit 10
+# Record a reviewed session summary
+node dist/cli.js session-summary /path/to/summary.md --record
 ```
 
 ## Memory Policy Model
@@ -183,11 +176,7 @@ For an initial small-team pilot, keep the scope tight:
 - 3 to 5 active users
 - 1 to 2 repos
 - a short list of accepted capture paths
-- regular operator review of:
-  - hygiene
-  - review queue
-  - stale-prone cleanup candidates
-  - promotable candidates
+- regular operator review of memory quality, not dashboard exhaust
 
 The goal of the pilot is not maximum automation. The goal is to learn which captured context actually improves team coordination.
 

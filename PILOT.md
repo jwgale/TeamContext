@@ -110,7 +110,6 @@ Before starting the pilot, the following should be true:
 - `hygiene` is understandable
 - `review-queue` is not full of obvious junk
 - likely test/demo data has already been cleaned
-- the dashboard is usable enough for a quick state read
 - the pilot users know the intended use of the system
 
 Minimum startup validation:
@@ -118,15 +117,14 @@ Minimum startup validation:
 ```bash
 npm run build
 node dist/cli.js doctor
-node dist/cli.js hygiene
+node dist/cli.js query "shared context" --mode durable --limit 5 --explain
+node dist/cli.js status --namespace default
 node dist/cli.js review-queue --limit 10
-node dist/cli.js pilot-trends
 ```
 
 Minimum service checks:
 
 - `http://127.0.0.1:3100/health`
-- `http://127.0.0.1:3100/dashboard`
 - `http://127.0.0.1:3100/api/doctor`
 
 ---
@@ -178,28 +176,22 @@ Example:
 node dist/cli.js query "auth retry handling" --scope auth --mode durable --limit 5 --explain
 ```
 
-### 7.1.1 Weekly operator trend check
+### 7.1.1 Weekly operator review
 
 At least once per week, the operator should run:
 
 ```bash
-node dist/cli.js pilot-report
-node dist/cli.js pilot-metrics
-node dist/cli.js pilot-trends
-node dist/cli.js team-pilot-summary
-node dist/cli.js pilot-hotspots
-node dist/cli.js pilot-cleanup-candidates
-node dist/cli.js pilot-operator-digest
+node dist/cli.js review-queue --limit 10 --pilot-mode --exclude-sources git_commit
+node dist/cli.js hygiene
 node dist/cli.js pilot-signals
 node dist/cli.js pilot-retrospective --scope shared-context-layer
 ```
 
-The point is not to admire the numbers. The point is to answer:
+The point is not to admire telemetry. The point is to answer:
 
 - is evidence creation still happening
-- is weekly cadence staying current
-- is backlog pressure shrinking or accumulating
-- are more participants and scopes becoming active over time
+- is the memory still trustworthy enough to consult
+- are cleanup and promotion decisions manageable
 
 ### 7.2 During Work
 
@@ -292,8 +284,7 @@ Check:
 - likely test/demo residue
 - whether the latest weekly report is fresh, aging, or missing
 - whether pilot evidence is accumulating instead of disappearing into the raw log
-- whether dashboard overview matches CLI reality
-- whether the dashboard checklist agrees with operator judgment
+- whether the support tooling still helps keep the memory trustworthy
 - whether the weekly snapshot is clean enough to reuse as a report draft
 
 Record a short weekly observation into SCL.
@@ -461,6 +452,6 @@ Do not let the pilot turn into:
 - enterprise security theater
 - “capture everything” ingestion
 - a proxy for deep distributed systems work
-- a vanity dashboard exercise
+- a vanity telemetry exercise
 
 The pilot is successful when it sharpens priorities and proves or disproves team-level value.

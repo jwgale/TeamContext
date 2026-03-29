@@ -894,6 +894,7 @@ Every future change should be judged against these principles:
 6. Governance should be built deliberately, not bolted on at the end.
 7. The system should remain useful to humans, not just agents.
 8. SCL should complement large-scale reasoning systems, not attempt to replace them.
+9. Agent-to-agent coordination value is the primary product test; dashboards, telemetry, and operator surfaces are support tooling only.
 
 ---
 
