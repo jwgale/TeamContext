@@ -244,6 +244,8 @@ Run:
 node dist/cli.js doctor
 node dist/cli.js pilot-report
 node dist/cli.js pilot-checklist
+node dist/cli.js pilot-history --limit 8
+node dist/cli.js pilot-metrics
 node dist/cli.js pilot-weekly-report --week week-1
 node dist/cli.js hygiene
 node dist/cli.js review-queue --limit 20
@@ -258,6 +260,8 @@ Check:
 - promotable backlog
 - stale-prone backlog
 - likely test/demo residue
+- whether the latest weekly report is fresh, aging, or missing
+- whether pilot evidence is accumulating instead of disappearing into the raw log
 - whether dashboard overview matches CLI reality
 - whether the dashboard checklist agrees with operator judgment
 - whether the weekly snapshot is clean enough to reuse as a report draft

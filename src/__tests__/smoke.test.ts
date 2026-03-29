@@ -59,7 +59,30 @@ test('server smoke endpoints are reachable', async () => {
     const reviewQueueResPromise = fetch(`${BASE_URL}/api/review-queue?limit=5&scope=shared-context-layer&exclude_sources=git_commit`);
     const pilotSummaryResPromise = fetch(`${BASE_URL}/api/pilot-summary`);
     const pilotChecklistResPromise = fetch(`${BASE_URL}/api/pilot-checklist`);
+    const pilotHistoryResPromise = fetch(`${BASE_URL}/api/pilot-history?limit=6`);
+    const pilotMetricsResPromise = fetch(`${BASE_URL}/api/pilot-metrics`);
     const pilotWeeklyReportResPromise = fetch(`${BASE_URL}/api/pilot-weekly-report?week=test-week&scope=shared-context-layer`);
+    const pilotWeeklyRenderResPromise = fetch(`${BASE_URL}/api/pilot-weekly-report/render`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        week: 'test-week',
+        scope: 'shared-context-layer',
+        observations: ['preview observation'],
+        next_priorities: ['preview priority'],
+      }),
+    });
+    const pilotWeeklyRecordResPromise = fetch(`${BASE_URL}/api/pilot-weekly-report/record`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        week: 'test-week',
+        scope: 'shared-context-layer',
+        author: 'smoke-test',
+        observations: ['smoke observation one', 'smoke observation two'],
+        next_priorities: ['priority one', 'priority two'],
+      }),
+    });
     const reviewActionResPromise = fetch(`${BASE_URL}/api/review-queue/action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -71,7 +94,7 @@ test('server smoke endpoints are reachable', async () => {
       body: JSON.stringify({}),
     });
 
-    const [healthRes, doctorRes, metricsRes, hygieneRes, queryRes, durableQueryRes, resummarizeRes, reviewQueueRes, pilotSummaryRes, pilotChecklistRes, pilotWeeklyReportRes, reviewActionRes, promoteAdminRes] = await Promise.all([
+    const [healthRes, doctorRes, metricsRes, hygieneRes, queryRes, durableQueryRes, resummarizeRes, reviewQueueRes, pilotSummaryRes, pilotChecklistRes, pilotHistoryRes, pilotMetricsRes, pilotWeeklyReportRes, pilotWeeklyRenderRes, pilotWeeklyRecordRes, reviewActionRes, promoteAdminRes] = await Promise.all([
       fetch(`${BASE_URL}/health`),
       fetch(`${BASE_URL}/api/doctor`),
       fetch(`${BASE_URL}/api/metrics`),
@@ -82,7 +105,11 @@ test('server smoke endpoints are reachable', async () => {
       reviewQueueResPromise,
       pilotSummaryResPromise,
       pilotChecklistResPromise,
+      pilotHistoryResPromise,
+      pilotMetricsResPromise,
       pilotWeeklyReportResPromise,
+      pilotWeeklyRenderResPromise,
+      pilotWeeklyRecordResPromise,
       reviewActionResPromise,
       promoteAdminResPromise,
     ]);
@@ -97,7 +124,11 @@ test('server smoke endpoints are reachable', async () => {
     assert.equal(reviewQueueRes.status, 200);
     assert.equal(pilotSummaryRes.status, 200);
     assert.equal(pilotChecklistRes.status, 200);
+    assert.equal(pilotHistoryRes.status, 200);
+    assert.equal(pilotMetricsRes.status, 200);
     assert.equal(pilotWeeklyReportRes.status, 200);
+    assert.equal(pilotWeeklyRenderRes.status, 200);
+    assert.equal(pilotWeeklyRecordRes.status, 200);
     assert.equal(reviewActionRes.status, 400);
     assert.equal(promoteAdminRes.status, 400);
 
@@ -123,16 +154,52 @@ test('server smoke endpoints are reachable', async () => {
       promotable_queue: { items: unknown[] };
       active_authors: number;
       active_scopes: number;
+      latest_weekly_report: null | {
+        cid: string;
+        summary: string;
+        occurred_at: string;
+        age_days: number;
+        freshness: string;
+      };
     };
     const pilotChecklist = await pilotChecklistRes.json() as {
       ok: boolean;
       items: Array<{ id: string; label: string; status: string; detail: string }>;
+    };
+    const pilotHistory = await pilotHistoryRes.json() as {
+      ok: boolean;
+      entries: unknown[];
+    };
+    const pilotMetrics = await pilotMetricsRes.json() as {
+      ok: boolean;
+      evidence_total: number;
+      evidence_last_14d: number;
+      weekly_reports_total: number;
+      weekly_reports_last_14d: number;
+      observations_total: number;
+      observations_last_14d: number;
+      counters: Record<string, number>;
     };
     const pilotWeeklyReport = await pilotWeeklyReportRes.json() as {
       ok: boolean;
       week: string;
       scope: string;
       content: string;
+    };
+    const pilotWeeklyRender = await pilotWeeklyRenderRes.json() as {
+      ok: boolean;
+      week: string;
+      scope: string;
+      content: string;
+    };
+    const pilotWeeklyRecord = await pilotWeeklyRecordRes.json() as {
+      ok: boolean;
+      cid: string;
+      week: string;
+      scope: string;
+      content: string;
+      conflicts: number;
+      warnings: string[];
     };
     const reviewAction = await reviewActionRes.json() as { error: string };
     const promoteAdmin = await promoteAdminRes.json() as { error: string };
@@ -149,7 +216,11 @@ test('server smoke endpoints are reachable', async () => {
     assert.equal(reviewQueue.ok, true);
     assert.equal(pilotSummary.ok, true);
     assert.equal(pilotChecklist.ok, true);
+    assert.equal(pilotHistory.ok, true);
+    assert.equal(pilotMetrics.ok, true);
     assert.equal(pilotWeeklyReport.ok, true);
+    assert.equal(pilotWeeklyRender.ok, true);
+    assert.equal(pilotWeeklyRecord.ok, true);
     assert.ok(Array.isArray(query.results));
     assert.ok(Array.isArray(query.explain));
     if (query.explain[0]) {
@@ -161,11 +232,32 @@ test('server smoke endpoints are reachable', async () => {
     assert.ok(Array.isArray(reviewQueue.items));
     assert.ok(Array.isArray(pilotSummary.review_queue.items));
     assert.ok(Array.isArray(pilotChecklist.items));
+    assert.ok(Array.isArray(pilotHistory.entries));
+    assert.ok(typeof pilotMetrics.evidence_total === 'number');
+    assert.ok(typeof pilotMetrics.weekly_reports_total === 'number');
+    assert.ok(typeof pilotMetrics.observations_total === 'number');
+    assert.ok(typeof pilotMetrics.counters.records_created === 'number');
     assert.equal(pilotWeeklyReport.week, 'test-week');
     assert.equal(pilotWeeklyReport.scope, 'shared-context-layer');
     assert.match(pilotWeeklyReport.content, /Pilot weekly report for test-week/);
+    assert.equal(pilotWeeklyRender.week, 'test-week');
+    assert.equal(pilotWeeklyRender.scope, 'shared-context-layer');
+    assert.match(pilotWeeklyRender.content, /- preview observation/);
+    assert.match(pilotWeeklyRender.content, /- preview priority/);
+    assert.equal(pilotWeeklyRecord.week, 'test-week');
+    assert.equal(pilotWeeklyRecord.scope, 'shared-context-layer');
+    assert.match(pilotWeeklyRecord.content, /Pilot weekly report for test-week/);
+    assert.match(pilotWeeklyRecord.content, /- smoke observation one/);
+    assert.match(pilotWeeklyRecord.content, /- priority one/);
+    assert.ok(typeof pilotWeeklyRecord.cid === 'string' && pilotWeeklyRecord.cid.length > 0);
+    assert.equal(typeof pilotWeeklyRecord.conflicts, 'number');
+    assert.ok(Array.isArray(pilotWeeklyRecord.warnings));
     assert.ok(typeof pilotSummary.review_queue_backlog === 'number');
     assert.ok(Array.isArray(pilotSummary.promotable_queue.items));
+    if (pilotSummary.latest_weekly_report) {
+      assert.ok(typeof pilotSummary.latest_weekly_report.cid === 'string');
+      assert.ok(['fresh', 'aging', 'stale', 'missing'].includes(pilotSummary.latest_weekly_report.freshness));
+    }
     assert.ok(typeof hygiene.sampled_entries === 'number');
     assert.ok(typeof hygiene.stale_prone_entries_active === 'number');
     assert.ok(typeof hygiene.promotable_entries_active === 'number');

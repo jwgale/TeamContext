@@ -161,18 +161,40 @@ async function runPilotSummary(): Promise<{
   recent_entries: number;
   active_authors: number;
   active_scopes: number;
+  latest_weekly_report: {
+    cid: string;
+    summary: string;
+    occurred_at: string;
+    age_days: number;
+    freshness: 'fresh' | 'aging' | 'stale' | 'missing';
+  } | null;
 }> {
   const actionableSince = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
-  const [health, hygiene, reviewQueue, promotableQueue, entries] = await Promise.all([
+  const [health, hygiene, reviewQueue, promotableQueue, entries, history] = await Promise.all([
     runDoctor(),
     runHygieneReport(),
     getReviewQueue({ limit: 20, since: actionableSince, exclude_sources: ['git_commit'], pilot_mode: true }),
     getReviewQueue({ limit: 20, since: actionableSince, policies: ['promotable'], actions: ['promote'], pilot_mode: true }),
     getRecentEntries({ limit: 50, since: actionableSince }),
+    runPilotHistory(12),
   ]);
 
   const activeAuthors = new Set(entries.map(entry => entry.author).filter(Boolean));
   const activeScopes = new Set(entries.flatMap(entry => entry.scope || []).filter(Boolean));
+  const latestWeeklyReport = (history.entries || []).find(entry => entry.scope.includes('weekly-report')) || null;
+  const latestWeeklyReportMeta = latestWeeklyReport
+    ? (() => {
+        const ageDays = Math.floor((Date.now() - new Date(latestWeeklyReport.occurred_at).getTime()) / (24 * 60 * 60 * 1000));
+        const freshness: 'fresh' | 'aging' | 'stale' = ageDays <= 7 ? 'fresh' : ageDays <= 14 ? 'aging' : 'stale';
+        return {
+          cid: latestWeeklyReport.cid,
+          summary: latestWeeklyReport.summary || latestWeeklyReport.content.slice(0, 80),
+          occurred_at: latestWeeklyReport.occurred_at,
+          age_days: ageDays,
+          freshness,
+        };
+      })()
+    : null;
 
   return {
     ok: health.ok,
@@ -184,6 +206,65 @@ async function runPilotSummary(): Promise<{
     recent_entries: entries.length,
     active_authors: activeAuthors.size,
     active_scopes: activeScopes.size,
+    latest_weekly_report: latestWeeklyReportMeta,
+  };
+}
+
+function isPilotEvidenceEntry(entry: {
+  scope: string[];
+  summary?: string;
+  content: string;
+  kind: string;
+  trust: string;
+}): boolean {
+  if (entry.trust === 'stale') return false;
+  if (entry.scope.includes('weekly-report')) return true;
+  if (entry.scope.includes('observations')) return true;
+  if (entry.scope.includes('pilot') && ['insight', 'decision', 'convention'].includes(entry.kind)) return true;
+  return (entry.summary || entry.content).startsWith('Pilot weekly report for ');
+}
+
+async function runPilotHistory(limit = 12): Promise<{
+  ok: boolean;
+  entries: Awaited<ReturnType<typeof getRecentEntries>>;
+}> {
+  const entries = await getRecentEntries({ limit: Math.max(limit * 3, 40), scope: ['pilot', 'weekly-report', 'observations'] });
+  const filtered = entries.filter(isPilotEvidenceEntry).slice(0, limit);
+  return {
+    ok: true,
+    entries: filtered,
+  };
+}
+
+async function runPilotMetrics(): Promise<{
+  ok: boolean;
+  evidence_total: number;
+  evidence_last_14d: number;
+  weekly_reports_total: number;
+  weekly_reports_last_14d: number;
+  observations_total: number;
+  observations_last_14d: number;
+  counters: ReturnType<typeof getMetricsSnapshot>['counters'];
+}> {
+  const entries = await getRecentEntries({ limit: 250, include_stale: true, scope: ['pilot', 'weekly-report', 'observations'] });
+  const now = Date.now();
+  const fourteenDaysMs = 14 * 24 * 60 * 60 * 1000;
+  const activePilotEvidence = entries.filter(isPilotEvidenceEntry);
+  const recentPilotEvidence = activePilotEvidence.filter(entry => now - new Date(entry.occurred_at).getTime() <= fourteenDaysMs);
+  const weeklyReports = activePilotEvidence.filter(entry => entry.scope.includes('weekly-report') || (entry.summary || entry.content).startsWith('Pilot weekly report for '));
+  const recentWeeklyReports = weeklyReports.filter(entry => now - new Date(entry.occurred_at).getTime() <= fourteenDaysMs);
+  const observations = activePilotEvidence.filter(entry => entry.scope.includes('observations'));
+  const recentObservations = observations.filter(entry => now - new Date(entry.occurred_at).getTime() <= fourteenDaysMs);
+
+  return {
+    ok: true,
+    evidence_total: activePilotEvidence.length,
+    evidence_last_14d: recentPilotEvidence.length,
+    weekly_reports_total: weeklyReports.length,
+    weekly_reports_last_14d: recentWeeklyReports.length,
+    observations_total: observations.length,
+    observations_last_14d: recentObservations.length,
+    counters: getMetricsSnapshot().counters,
   };
 }
 
@@ -199,6 +280,7 @@ function buildPilotChecklist(summary: Awaited<ReturnType<typeof runPilotSummary>
   const promotableCount = summary.promotable_queue.items.length;
   const staleProneCount = summary.hygiene.stale_prone_entries_active;
   const likelyTestCount = summary.hygiene.likely_test_entries_active;
+  const latestWeeklyReport = summary.latest_weekly_report;
 
   return [
     {
@@ -239,14 +321,46 @@ function buildPilotChecklist(summary: Awaited<ReturnType<typeof runPilotSummary>
         ? 'No likely test/demo entries are active.'
         : `${likelyTestCount} likely test/demo item(s) are still active and should be cleaned up.`,
     },
+    {
+      id: 'weekly-cadence',
+      label: 'Weekly evidence cadence',
+      status: !latestWeeklyReport
+        ? 'fail'
+        : latestWeeklyReport.freshness === 'fresh'
+          ? 'pass'
+          : latestWeeklyReport.freshness === 'aging'
+            ? 'warn'
+            : 'fail',
+      detail: !latestWeeklyReport
+        ? 'No recorded weekly report has been found yet.'
+        : `Latest weekly report is ${latestWeeklyReport.age_days} day(s) old (${latestWeeklyReport.freshness}).`,
+    },
   ];
 }
 
-function buildPilotWeeklyReport(summary: Awaited<ReturnType<typeof runPilotSummary>>, weekLabel: string, scopeLabel: string): string {
+function buildPilotWeeklyReport(
+  summary: Awaited<ReturnType<typeof runPilotSummary>>,
+  weekLabel: string,
+  scopeLabel: string,
+  opts?: {
+    observations?: string[];
+    next_priorities?: string[];
+  }
+): string {
   const reviewItems = summary.review_queue.items || [];
   const promotableItems = summary.promotable_queue.items || [];
   const checklist = buildPilotChecklist(summary);
   const date = new Date().toISOString().slice(0, 10);
+  const observations = (opts?.observations && opts.observations.length > 0)
+    ? opts.observations.map(item => `- ${item}`)
+    : [
+        '- Add concrete value signals here.',
+        '- Add false positives, stale-memory incidents, or missing-context failures here.',
+        '- Add cleanup or promotion decisions made during the weekly review here.',
+      ];
+  const nextPriorities = (opts?.next_priorities && opts.next_priorities.length > 0)
+    ? opts.next_priorities.map(item => `- ${item}`)
+    : ['-', '-', '-'];
 
   const topReview = reviewItems.slice(0, 3).map((item: any) =>
     `- ${item.node.cid}: ${item.node.summary} (${item.recommended_action}, ${item.curation_policy})`
@@ -287,14 +401,10 @@ function buildPilotWeeklyReport(summary: Awaited<ReturnType<typeof runPilotSumma
     topPromotable,
     '',
     'Operator observations:',
-    '- Add concrete value signals here.',
-    '- Add false positives, stale-memory incidents, or missing-context failures here.',
-    '- Add cleanup or promotion decisions made during the weekly review here.',
+    ...observations,
     '',
     'Next changes to prioritize:',
-    '-',
-    '-',
-    '-',
+    ...nextPriorities,
   ].join('\n');
 }
 
@@ -912,6 +1022,60 @@ async function main() {
 
             res.writeHead(result.success ? 200 : 400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: result.success, ...result }));
+          } else if (req.url === '/api/pilot-weekly-report/record') {
+            const week = typeof payload.week === 'string' && payload.week.trim() ? payload.week.trim() : 'current-week';
+            const scope = typeof payload.scope === 'string' && payload.scope.trim() ? payload.scope.trim() : 'shared-context-layer';
+            const author = typeof payload.author === 'string' && payload.author.trim() ? payload.author.trim() : 'dashboard-operator';
+            const observations = Array.isArray(payload.observations)
+              ? payload.observations.filter((item: unknown) => typeof item === 'string').map((item: string) => item.trim()).filter(Boolean)
+              : [];
+            const nextPriorities = Array.isArray(payload.next_priorities)
+              ? payload.next_priorities.filter((item: unknown) => typeof item === 'string').map((item: string) => item.trim()).filter(Boolean)
+              : [];
+            const report = await runPilotSummary();
+            const content = buildPilotWeeklyReport(report, week, scope, {
+              observations,
+              next_priorities: nextPriorities,
+            });
+            const result = await recordContext({
+              author,
+              kind: 'insight',
+              source: 'manual',
+              scope: ['shared-context-layer', 'phase-3', 'pilot', 'weekly-report'],
+              content,
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              cid: result.cid,
+              week,
+              scope,
+              content,
+              conflicts: result.conflicts.length,
+              warnings: result.warnings || [],
+            }));
+          } else if (req.url === '/api/pilot-weekly-report/render') {
+            const week = typeof payload.week === 'string' && payload.week.trim() ? payload.week.trim() : 'current-week';
+            const scope = typeof payload.scope === 'string' && payload.scope.trim() ? payload.scope.trim() : 'shared-context-layer';
+            const observations = Array.isArray(payload.observations)
+              ? payload.observations.filter((item: unknown) => typeof item === 'string').map((item: string) => item.trim()).filter(Boolean)
+              : [];
+            const nextPriorities = Array.isArray(payload.next_priorities)
+              ? payload.next_priorities.filter((item: unknown) => typeof item === 'string').map((item: string) => item.trim()).filter(Boolean)
+              : [];
+            const report = await runPilotSummary();
+            const content = buildPilotWeeklyReport(report, week, scope, {
+              observations,
+              next_priorities: nextPriorities,
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              week,
+              scope,
+              generated_at: new Date().toISOString(),
+              content,
+            }));
           } else {
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Unknown API endpoint' }));
@@ -970,6 +1134,15 @@ async function main() {
             const checklist = buildPilotChecklist(report);
             res.writeHead(report.ok ? 200 : 503, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: report.ok, generated_at: new Date().toISOString(), items: checklist }));
+          } else if (url.pathname === '/api/pilot-history') {
+            const limit = parseInt(url.searchParams.get('limit') || '12', 10);
+            const history = await runPilotHistory(limit);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(history));
+          } else if (url.pathname === '/api/pilot-metrics') {
+            const metrics = await runPilotMetrics();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(metrics));
           } else if (url.pathname === '/api/pilot-weekly-report') {
             const week = url.searchParams.get('week') || 'current-week';
             const scope = url.searchParams.get('scope') || 'shared-context-layer';

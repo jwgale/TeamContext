@@ -383,6 +383,11 @@ async function cmdPilotReport() {
   console.log(`  Recent entries:     ${report.recent_entries}`);
   console.log(`  Active authors:     ${report.active_authors}`);
   console.log(`  Active scopes:      ${report.active_scopes}`);
+  if (report.latest_weekly_report) {
+    console.log(`  Latest weekly:      ${report.latest_weekly_report.age_days}d old (${report.latest_weekly_report.freshness})`);
+  } else {
+    console.log(`  Latest weekly:      none recorded`);
+  }
 
   if (report.review_queue.items.length > 0) {
     console.log(`\n${c.bold}Top Review Items${c.reset}`);
@@ -420,6 +425,45 @@ async function cmdPilotChecklist() {
     console.log(`  ${item.label}: ${badge}`);
     console.log(`    ${c.dim}${item.detail}${c.reset}`);
   }
+}
+
+async function cmdPilotHistory(args: string[]) {
+  let limit = 10;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--limit' && args[i + 1]) limit = parseInt(args[++i], 10);
+  }
+
+  const history = await get(`/api/pilot-history?limit=${encodeURIComponent(String(limit))}`);
+  const entries = history.entries || [];
+
+  console.log(`\n${c.bold}Pilot History${c.reset}\n`);
+  if (entries.length === 0) {
+    console.log(`  ${c.dim}No pilot evidence entries found.${c.reset}`);
+    return;
+  }
+
+  for (let i = 0; i < entries.length; i++) {
+    console.log(formatNode(entries[i], i));
+  }
+}
+
+async function cmdPilotMetrics() {
+  const metrics = await get('/api/pilot-metrics');
+
+  console.log(`\n${c.bold}Pilot Metrics${c.reset}\n`);
+  console.log(`  Evidence total:         ${metrics.evidence_total}`);
+  console.log(`  Evidence last 14d:      ${metrics.evidence_last_14d}`);
+  console.log(`  Weekly reports total:   ${metrics.weekly_reports_total}`);
+  console.log(`  Weekly reports last14d: ${metrics.weekly_reports_last_14d}`);
+  console.log(`  Observations total:     ${metrics.observations_total}`);
+  console.log(`  Observations last14d:   ${metrics.observations_last_14d}`);
+  console.log(`\n${c.bold}Relevant Counters${c.reset}`);
+  console.log(`  records_created         ${metrics.counters.records_created}`);
+  console.log(`  queries_executed        ${metrics.counters.queries_executed}`);
+  console.log(`  context_updates         ${metrics.counters.context_updates}`);
+  console.log(`  doctor_checks           ${metrics.counters.doctor_checks}`);
+  console.log(`  conflicts_detected      ${metrics.counters.conflicts_detected}`);
+  console.log(`  embedding_failures      ${metrics.counters.embedding_failures}`);
 }
 
 async function cmdPilotWeeklyReport(args: string[]) {
@@ -773,6 +817,8 @@ ${c.bold}Usage:${c.reset}
   ctx doctor                                    Run health and telemetry checks
   ctx pilot-report                              Show pilot-oriented health and curation summary
   ctx pilot-checklist                           Show operator checks for the current pilot state
+  ctx pilot-history [--limit N]                 Show recent pilot evidence and weekly reports
+  ctx pilot-metrics                             Show pilot evidence totals and recent activity metrics
   ctx pilot-weekly-report [--week W] [--scope tag] [--author X] [--record]
                                                 Generate a weekly pilot report and optionally record it into SCL
   ctx hygiene                                   Show data hygiene and likely test-data signals
@@ -834,6 +880,12 @@ async function main() {
         break;
       case 'pilot-checklist':
         await cmdPilotChecklist();
+        break;
+      case 'pilot-history':
+        await cmdPilotHistory(rest);
+        break;
+      case 'pilot-metrics':
+        await cmdPilotMetrics();
         break;
       case 'pilot-weekly-report':
         await cmdPilotWeeklyReport(rest);

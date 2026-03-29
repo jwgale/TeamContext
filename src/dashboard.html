@@ -294,6 +294,32 @@
       flex-wrap: wrap;
     }
 
+    .snapshot-inputs {
+      display: grid;
+      gap: 10px;
+    }
+
+    .snapshot-field label {
+      display: block;
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin-bottom: 6px;
+    }
+
+    .snapshot-field textarea {
+      width: 100%;
+      min-height: 88px;
+      resize: vertical;
+      background: var(--bg-primary);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text-primary);
+      padding: 10px 12px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
     .snapshot-preview {
       background: var(--bg-primary);
       border: 1px solid var(--border);
@@ -818,9 +844,47 @@
     <div class="snapshot-body">
       <div class="snapshot-controls">
         <button class="action-btn" id="snapshot-copy">Copy Markdown</button>
+        <button class="action-btn" id="snapshot-refresh">Refresh Preview</button>
+        <button class="action-btn promote" id="snapshot-record">Record To SCL</button>
+      </div>
+      <div class="snapshot-inputs">
+        <div class="snapshot-field">
+          <label for="snapshot-observations">Operator observations, one line per item</label>
+          <textarea id="snapshot-observations" placeholder="Roadmap context helped onboarding another session&#10;Review queue false positives dropped after pilot-mode filtering"></textarea>
+        </div>
+        <div class="snapshot-field">
+          <label for="snapshot-priorities">Next priorities, one line per item</label>
+          <textarea id="snapshot-priorities" placeholder="Reduce stale-prone historical residue in pilot surfaces&#10;Improve capture quality for multi-repo work"></textarea>
+        </div>
       </div>
       <div class="snapshot-meta" id="snapshot-meta">Loading preview&hellip;</div>
       <pre class="snapshot-preview" id="snapshot-preview">Loading&hellip;</pre>
+    </div>
+  </div>
+
+  <div class="card full-width">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-purple)"></span>
+        Pilot Evidence
+      </div>
+      <span class="card-count" id="history-count">0</span>
+    </div>
+    <div class="card-body" id="history-body" role="list" aria-label="Recent pilot evidence">
+      <div class="empty-state">Loading&hellip;</div>
+    </div>
+  </div>
+
+  <div class="card full-width">
+    <div class="card-header">
+      <div class="card-title">
+        <span class="indicator" style="background: var(--accent-cyan)"></span>
+        Pilot Metrics
+      </div>
+      <span class="card-count" id="pilot-metrics-count">0</span>
+    </div>
+    <div class="card-body" id="pilot-metrics-body" aria-label="Pilot metrics summary">
+      <div class="empty-state">Loading&hellip;</div>
     </div>
   </div>
 
@@ -1064,7 +1128,7 @@ function renderAgents(entries) {
   }).join('');
 }
 
-function renderOverview(doctor, hygiene, reviewQueue, logEntries) {
+function renderOverview(doctor, hygiene, reviewQueue, logEntries, pilotSummary) {
   const el = document.getElementById('overview-body');
   const activeAgents = new Set((logEntries || []).map(entry => entry.author).filter(Boolean)).size;
   const reviewItems = (reviewQueue?.items || []).length;
@@ -1072,6 +1136,7 @@ function renderOverview(doctor, hygiene, reviewQueue, logEntries) {
   const staleProne = hygiene?.stale_prone_entries_active || 0;
   const likelyTest = hygiene?.likely_test_entries_active || 0;
   const healthOk = !!doctor?.ok;
+  const latestWeekly = pilotSummary?.latest_weekly_report || null;
 
   const stats = [
     {
@@ -1109,6 +1174,20 @@ function renderOverview(doctor, hygiene, reviewQueue, logEntries) {
       value: String(activeAgents),
       detail: 'Distinct authors in the recent timeline',
       cls: 'overview-ok',
+    },
+    {
+      label: 'Latest Weekly',
+      value: latestWeekly ? `${latestWeekly.age_days}d` : 'none',
+      detail: latestWeekly
+        ? `Most recent recorded weekly report is ${latestWeekly.freshness}`
+        : 'No recorded weekly report yet',
+      cls: !latestWeekly
+        ? 'overview-bad'
+        : latestWeekly.freshness === 'fresh'
+          ? 'overview-ok'
+          : latestWeekly.freshness === 'aging'
+            ? 'overview-warn'
+            : 'overview-bad',
     },
   ];
 
@@ -1266,12 +1345,95 @@ function renderWeeklySnapshot(data) {
   meta.textContent = `Generated ${generatedAt} for ${data?.week || 'current-week'} in scope ${data?.scope || 'shared-context-layer'}.`;
 }
 
+function renderPilotHistory(data) {
+  const el = document.getElementById('history-body');
+  const entries = data?.entries || [];
+  document.getElementById('history-count').textContent = entries.length;
+
+  if (entries.length === 0) {
+    el.innerHTML = '<div class="empty-state">No pilot evidence has been recorded yet</div>';
+    return;
+  }
+
+  el.innerHTML = entries.map(entry => `
+    <div class="timeline-entry" role="listitem">
+      <span class="timeline-tier tier-${escapeHtml(entry.tier)}">${escapeHtml(entry.tier)}</span>
+      <div class="timeline-content">
+        <div class="timeline-summary">
+          <span class="trust-badge trust-${escapeHtml(entry.trust)}" title="${escapeHtml(entry.trust)}"></span>
+          ${escapeHtml(entry.summary || entry.content?.substring(0, 80))}
+        </div>
+        <div class="timeline-meta">
+          <span>${escapeHtml(entry.kind)}</span>
+          <span>${escapeHtml(entry.author)}</span>
+          <span>${(entry.scope || []).map(s => escapeHtml(s)).join(', ') || 'no scope'}</span>
+        </div>
+      </div>
+      <div class="timeline-time">${timeAgo(entry.occurred_at)}</div>
+    </div>
+  `).join('');
+}
+
+function renderPilotMetrics(data) {
+  const el = document.getElementById('pilot-metrics-body');
+  const rows = [
+    ['Evidence total', String(data?.evidence_total ?? 0)],
+    ['Evidence last 14d', String(data?.evidence_last_14d ?? 0)],
+    ['Weekly reports total', String(data?.weekly_reports_total ?? 0)],
+    ['Weekly reports last 14d', String(data?.weekly_reports_last_14d ?? 0)],
+    ['Observations total', String(data?.observations_total ?? 0)],
+    ['Observations last 14d', String(data?.observations_last_14d ?? 0)],
+    ['Records created', String(data?.counters?.records_created ?? 0)],
+    ['Queries executed', String(data?.counters?.queries_executed ?? 0)],
+    ['Context updates', String(data?.counters?.context_updates ?? 0)],
+    ['Embedding failures', String(data?.counters?.embedding_failures ?? 0)],
+  ];
+  document.getElementById('pilot-metrics-count').textContent = String(rows.length);
+
+  el.innerHTML = `
+    <table class="signals-table" role="table">
+      <thead>
+        <tr>
+          <th>Metric</th>
+          <th class="num">Value</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rows.map(([label, value]) => `
+          <tr>
+            <td>${escapeHtml(label)}</td>
+            <td class="num">${escapeHtml(value)}</td>
+          </tr>
+        `).join('')}
+      </tbody>
+    </table>
+  `;
+}
+
+function collectSnapshotInputs() {
+  const observations = (document.getElementById('snapshot-observations').value || '')
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean);
+  const nextPriorities = (document.getElementById('snapshot-priorities').value || '')
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean);
+
+  return {
+    week: 'current-week',
+    scope: 'shared-context-layer',
+    observations,
+    next_priorities: nextPriorities,
+  };
+}
+
 // --- Data fetching ---
 
 async function refresh() {
   try {
     const since = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
-    const [logData, conflictData, signalData, doctorData, hygieneData, reviewQueueData, checklistData, snapshotData] = await Promise.all([
+    const [logData, conflictData, signalData, doctorData, hygieneData, reviewQueueData, checklistData, snapshotData, historyData, pilotSummaryData, pilotMetricsData] = await Promise.all([
       fetchJson('/api/log?limit=15'),
       fetchJson('/api/conflicts'),
       fetchJson('/api/signals?limit=15'),
@@ -1280,13 +1442,18 @@ async function refresh() {
       fetchJson(`/api/review-queue?limit=10&since=${encodeURIComponent(since)}&exclude_sources=git_commit&pilot_mode=true`),
       fetchJson('/api/pilot-checklist'),
       fetchJson('/api/pilot-weekly-report?week=current-week&scope=shared-context-layer'),
+      fetchJson('/api/pilot-history?limit=8'),
+      fetchJson('/api/pilot-summary'),
+      fetchJson('/api/pilot-metrics'),
     ]);
 
-    renderOverview(doctorData, hygieneData, reviewQueueData, logData.entries || []);
+    renderOverview(doctorData, hygieneData, reviewQueueData, logData.entries || [], pilotSummaryData);
     renderPilotActions(reviewQueueData);
     renderChecklist(checklistData);
     renderBacklogControls(hygieneData);
     renderWeeklySnapshot(snapshotData);
+    renderPilotHistory(historyData);
+    renderPilotMetrics(pilotMetricsData);
     renderTimeline(logData.entries || []);
     renderConflicts(conflictData.conflicts || []);
     renderSignals(signalData.signals || []);
@@ -1323,6 +1490,36 @@ document.getElementById('snapshot-copy').addEventListener('click', async () => {
     document.getElementById('snapshot-meta').textContent = 'Weekly snapshot copied to clipboard.';
   } catch (err) {
     alert(`Copy failed: ${err.message}`);
+  }
+});
+
+document.getElementById('snapshot-refresh').addEventListener('click', async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const preview = await postJson('/api/pilot-weekly-report/render', collectSnapshotInputs());
+    renderWeeklySnapshot(preview);
+  } catch (err) {
+    alert(`Preview refresh failed: ${err.message}`);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.getElementById('snapshot-record').addEventListener('click', async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const result = await postJson('/api/pilot-weekly-report/record', {
+      author: 'dashboard-operator',
+      ...collectSnapshotInputs(),
+    });
+    document.getElementById('snapshot-meta').textContent = `Weekly snapshot recorded to SCL as ${result.cid}.`;
+    await refresh();
+  } catch (err) {
+    alert(`Record failed: ${err.message}`);
+  } finally {
+    button.disabled = false;
   }
 });
 

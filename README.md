@@ -84,6 +84,8 @@ npm run build
 node dist/cli.js doctor
 node dist/cli.js pilot-report
 node dist/cli.js pilot-checklist
+node dist/cli.js pilot-history --limit 8
+node dist/cli.js pilot-metrics
 node dist/cli.js pilot-weekly-report --week week-1
 node dist/cli.js hygiene
 node dist/cli.js review-queue --limit 10
@@ -104,6 +106,8 @@ The CLI remains the primary operator surface during the pilot, but the dashboard
 - Pilot Actions
 - Operator Checklist
 - Weekly Snapshot preview
+- Pilot Evidence
+- Pilot Metrics
 
 Examples:
 
@@ -113,6 +117,12 @@ node dist/cli.js query "shared context" --mode durable --limit 5 --explain
 
 # Show the current pilot checklist
 node dist/cli.js pilot-checklist
+
+# Show recent pilot evidence
+node dist/cli.js pilot-history --limit 8
+
+# Show pilot evidence and usage metrics
+node dist/cli.js pilot-metrics
 
 # Review entries that still need curation
 node dist/cli.js review-queue --limit 10
