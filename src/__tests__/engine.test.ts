@@ -1201,6 +1201,102 @@ test('initSession excludes the requesting agent active work and git commit trace
   assert.deepEqual(session.active_work.map(node => node.cid), ['other-work-cid']);
 });
 
+test('core handoff loop keeps peer context visible and durable decisions retrievable', async () => {
+  const now = new Date().toISOString();
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:handoff-decision',
+        cid: 'handoff-decision',
+        summary: 'Use SCL handoff summaries to preserve important decisions between sessions',
+        content: 'Decision: Use SCL handoff summaries to preserve important decisions between sessions.',
+        tier: 'L1',
+        trust: 'consensus',
+        kind: 'decision',
+        source: 'manual',
+        author: 'agent-a',
+        scope: ['shared-context-layer', 'handoff'],
+        occurred_at: now,
+      }),
+      makeNode({
+        id: 'context_node:peer-active',
+        cid: 'peer-active',
+        summary: 'Implement handoff flow for agent collaboration',
+        content: 'Active work: Implement handoff flow for agent collaboration.',
+        tier: 'L2',
+        trust: 'individual',
+        kind: 'active_work',
+        source: 'manual',
+        author: 'agent-a',
+        scope: ['shared-context-layer', 'handoff'],
+        occurred_at: now,
+      }),
+      makeNode({
+        id: 'context_node:self-active',
+        cid: 'self-active',
+        summary: 'Agent B local scratch work',
+        content: 'Active work: agent-b is exploring alternative wording for the handoff docs.',
+        tier: 'L2',
+        trust: 'individual',
+        kind: 'active_work',
+        source: 'manual',
+        author: 'agent-b',
+        scope: ['shared-context-layer', 'handoff'],
+        occurred_at: now,
+      }),
+      makeNode({
+        id: 'context_node:commit-noise',
+        cid: 'commit-noise',
+        summary: 'Refactor handoff docs',
+        content: 'Refactor handoff docs',
+        tier: 'L3',
+        trust: 'tentative',
+        kind: 'insight',
+        source: 'git_commit',
+        author: 'agent-a',
+        scope: ['shared-context-layer', 'handoff'],
+        occurred_at: now,
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+    generateEmbedding: async () => {
+      throw new Error('embedding offline');
+    },
+  });
+
+  const session = await initSession({
+    agent: 'agent-b',
+    scope: ['handoff'],
+    namespace: 'default',
+    access_max: 'internal',
+  });
+
+  assert.deepEqual(session.recent_decisions.map(node => node.cid), ['handoff-decision']);
+  assert.deepEqual(session.active_work.map(node => node.cid), ['peer-active']);
+
+  const results = await queryContextDetailed({
+    query: 'handoff decisions for shared context',
+    scope: ['handoff'],
+    retrieval_mode: 'durable',
+    limit: 5,
+  });
+
+  assert.equal(results[0]?.node.cid, 'handoff-decision');
+  assert.equal(results.some(result => result.node.cid === 'commit-noise'), false);
+
+  const status = await getStatus({
+    namespace: 'default',
+    access_max: 'internal',
+    scope: ['handoff'],
+  });
+
+  assert.deepEqual(status.recent_decisions.map(node => node.cid), ['handoff-decision']);
+  assert.deepEqual(status.active_work.map(node => node.cid).sort(), ['peer-active', 'self-active']);
+});
+
 test('getVotingSignals respects scope filtering', async () => {
   const db = new FakeDb({
     contextNodes: [

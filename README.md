@@ -50,6 +50,7 @@ See [ROADMAP.md](./ROADMAP.md) for the full longitudinal plan.
 See [PILOT.md](./PILOT.md) for the small-team pilot protocol.
 See [TEAM-PILOT.md](./TEAM-PILOT.md) for the multi-user execution guide.
 See [verify/README.md](./verify/README.md) for the Phase 7 verification surface.
+See [docs/real-agent-workflows.md](./docs/real-agent-workflows.md) for the concrete daily collaboration loop SCL is meant to improve.
 
 ## Stack
 
