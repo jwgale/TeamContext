@@ -11,8 +11,9 @@
     "dev": "tsx src/server.ts",
     "ctx": "tsx src/cli.ts",
     "build": "tsc",
+    "verify": "cargo test --manifest-path verify/Cargo.toml",
     "start": "node dist/server.js",
-    "test": "npm run build && node --test dist/__tests__/**/*.test.js"
+    "test": "npm run build && node --test dist/__tests__/**/*.test.js && npm run verify"
   },
   "keywords": [
     "mcp",

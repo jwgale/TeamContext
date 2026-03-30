@@ -36,17 +36,20 @@ These exist to keep the memory substrate trustworthy, but they are not the main 
 
 ## Current Stage
 
-The repository is currently in early Phase 5 of the roadmap:
+The repository is currently through the tight Phase 7 pass of the roadmap:
 
 - Phase 1: prototype hardening and operator basics is complete
 - Phase 2: memory-quality, review, cleanup, and policy workflows are complete for the current prototype cut
 - Phase 3: pilot-readiness workflows are complete for the current prototype cut
 - Phase 4: workflow-native capture is complete for the current prototype cut
-- Phase 5: measured team-pilot execution is now underway
+- Phase 5: measured team-pilot execution workflows are complete for the prototype cut
+- Phase 6: governance foundations are complete for the prototype cut
+- Phase 7: collaboration-critical semantics are now verified in the Rust Stateright models
 
 See [ROADMAP.md](./ROADMAP.md) for the full longitudinal plan.
 See [PILOT.md](./PILOT.md) for the small-team pilot protocol.
 See [TEAM-PILOT.md](./TEAM-PILOT.md) for the multi-user execution guide.
+See [verify/README.md](./verify/README.md) for the Phase 7 verification surface.
 
 ## Stack
 
@@ -106,6 +109,7 @@ These are the checks that matter most for the core shared-memory loop:
 
 ```bash
 npm run build
+npm run verify
 node dist/cli.js doctor
 node dist/cli.js query "shared context" --mode durable --limit 5 --explain
 node dist/cli.js status --namespace default
@@ -118,6 +122,25 @@ Useful URLs:
 - `http://127.0.0.1:3100/api/doctor`
 
 The dashboard at `http://127.0.0.1:3100/dashboard` is optional human telemetry, not part of the required agent collaboration loop.
+
+## Verification
+
+Phase 7 adds a tight Rust verification surface for the memory semantics that most directly
+affect agent collaboration:
+
+- node lifecycle and trust transitions
+- duplicate parallel record convergence
+- stale race handling
+- namespace/access guardrails
+- `context_init`-style visibility filtering
+
+Run it with:
+
+```bash
+npm run verify
+```
+
+For direct model runs, see [verify/README.md](./verify/README.md).
 
 ## Core Workflows
 
