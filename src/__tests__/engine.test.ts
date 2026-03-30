@@ -5,6 +5,7 @@ import {
   __resetEngineTestDeps,
   __setEngineTestDeps,
   __summarizeContentForTest,
+  getConflicts,
   getReviewQueue,
   getStatus,
   getVotingSignals,
@@ -29,11 +30,13 @@ type ViewRecord = {
 class FakeDb {
   readonly contextNodes: ContextNode[];
   readonly contextViews: ViewRecord[];
+  readonly conflictEdges: Array<Record<string, unknown>>;
   readonly auditLogs: Array<Record<string, unknown>> = [];
 
-  constructor(opts?: { contextNodes?: ContextNode[]; contextViews?: ViewRecord[] }) {
+  constructor(opts?: { contextNodes?: ContextNode[]; contextViews?: ViewRecord[]; conflictEdges?: Array<Record<string, unknown>> }) {
     this.contextNodes = opts?.contextNodes ? [...opts.contextNodes] : [];
     this.contextViews = opts?.contextViews ? [...opts.contextViews] : [];
+    this.conflictEdges = opts?.conflictEdges ? [...opts.conflictEdges] : [];
   }
 
   async query<T>(sql: string, params: Record<string, unknown> = {}): Promise<[T]> {
@@ -125,7 +128,7 @@ class FakeDb {
     }
 
     if (sql.startsWith('SELECT *, in.cid AS in_cid')) {
-      return [[] as T];
+      return [this.conflictEdges as T];
     }
 
     if (sql.startsWith('UPDATE $id SET trust =')) {
@@ -366,6 +369,7 @@ test('queryContextDetailed applies quality-aware ranking to prefer higher-signal
 
   const results = await queryContextDetailed({
     query: 'shared context retrieval',
+    retrieval_mode: 'full',
     limit: 5,
   });
 
@@ -378,6 +382,159 @@ test('queryContextDetailed applies quality-aware ranking to prefer higher-signal
   assert.equal(results[1]?.curation_policy, 'stale_prone');
   assert.ok((results[0]?.quality_reasons || []).some(reason => reason.includes('policy:durable')));
   assert.ok((results[1]?.quality_reasons || []).some(reason => reason.includes('policy:stale_prone')));
+});
+
+test('queryContextDetailed balanced mode excludes commit traces and observation noise by default', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:commit',
+        cid: 'commit-cid',
+        source: 'git_commit',
+        summary: 'Complete Phase 6 governance foundations',
+        content: 'shared context implementation trace',
+      }),
+      makeNode({
+        id: 'context_node:observation',
+        cid: 'observation-cid',
+        source: 'manual',
+        summary: 'Pilot observation (helped): shared context reduced duplicate investigation',
+        content: 'Pilot observation (helped): shared context reduced duplicate investigation',
+        scope: ['pilot', 'observations', 'helped'],
+      }),
+      makeNode({
+        id: 'context_node:weekly-report',
+        cid: 'weekly-report-cid',
+        source: 'manual',
+        summary: 'Likely test noise active: 10',
+        content: 'Pilot weekly report for current-week',
+        scope: ['pilot', 'weekly-report', 'shared-context-layer'],
+      }),
+      makeNode({
+        id: 'context_node:decision',
+        cid: 'decision-cid',
+        source: 'artifact_file',
+        summary: 'Created ROADMAP',
+        content: 'Shared context roadmap for durable team knowledge.',
+        trust: 'consensus',
+        tier: 'L1',
+        kind: 'decision',
+        scope: ['shared-context-layer'],
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+    generateEmbedding: async () => {
+      throw new Error('embedding offline');
+    },
+  });
+
+  const results = await queryContextDetailed({
+    query: 'shared context',
+    retrieval_mode: 'balanced',
+    limit: 10,
+  });
+
+  assert.deepEqual(results.map(result => result.node.cid), ['decision-cid']);
+});
+
+test('queryContextDetailed includes observations when the query is explicitly about pilot observations', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:observation',
+        cid: 'observation-cid',
+        source: 'manual',
+        summary: 'Pilot observation (helped): shared context reduced duplicate investigation',
+        content: 'Pilot observation (helped): shared context reduced duplicate investigation',
+        scope: ['pilot', 'observations', 'helped'],
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+    generateEmbedding: async () => {
+      throw new Error('embedding offline');
+    },
+  });
+
+  const results = await queryContextDetailed({
+    query: 'pilot observations helped',
+    retrieval_mode: 'balanced',
+    limit: 10,
+  });
+
+  assert.deepEqual(results.map(result => result.node.cid), ['observation-cid']);
+});
+
+test('queryContextDetailed includes weekly reports when the query is explicitly about pilot reports', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:weekly-report',
+        cid: 'weekly-report-cid',
+        source: 'manual',
+        summary: 'Likely test noise active: 10',
+        content: 'Pilot weekly report for current-week',
+        scope: ['pilot', 'weekly-report', 'shared-context-layer'],
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+    generateEmbedding: async () => {
+      throw new Error('embedding offline');
+    },
+  });
+
+  const results = await queryContextDetailed({
+    query: 'pilot weekly report',
+    retrieval_mode: 'balanced',
+    limit: 10,
+  });
+
+  assert.deepEqual(results.map(result => result.node.cid), ['weekly-report-cid']);
+});
+
+test('queryContextDetailed balanced mode falls back to non-telemetry trace context when no durable matches exist', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:commit',
+        cid: 'commit-cid',
+        source: 'git_commit',
+        summary: 'Complete Phase 6 governance foundations',
+        content: 'shared context implementation trace',
+      }),
+      makeNode({
+        id: 'context_node:observation',
+        cid: 'observation-cid',
+        source: 'manual',
+        summary: 'Pilot observation (helped): shared context reduced duplicate investigation',
+        content: 'Pilot observation (helped): shared context reduced duplicate investigation',
+        scope: ['pilot', 'observations', 'helped'],
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+    generateEmbedding: async () => {
+      throw new Error('embedding offline');
+    },
+  });
+
+  const results = await queryContextDetailed({
+    query: 'shared context',
+    retrieval_mode: 'balanced',
+    limit: 10,
+  });
+
+  assert.deepEqual(results.map(result => result.node.cid), ['commit-cid']);
 });
 
 test('queryContextDetailed durable mode excludes git commit artifacts by default', async () => {
@@ -630,6 +787,105 @@ test('getReviewQueue can filter promotable endorsement candidates', async () => 
   assert.deepEqual(report.items.map(item => item.node.cid), ['promotable-cid']);
   assert.equal(report.items[0]?.curation_policy, 'promotable');
   assert.equal(report.items[0]?.recommended_action, 'promote');
+});
+
+test('getConflicts excludes support-tooling conflicts by default', async () => {
+  const supportNode = makeNode({
+    cid: 'support-cid',
+    summary: 'Likely test noise active: 1',
+    content: 'Pilot weekly report for current-week',
+    scope: ['pilot', 'weekly-report'],
+    source: 'manual',
+  });
+  const decisionNode = makeNode({
+    cid: 'decision-cid',
+    summary: 'Decision: keep shared memory durable and scoped',
+    content: 'Shared context should prefer durable collaboration memory.',
+    kind: 'decision',
+    tier: 'L1',
+    trust: 'consensus',
+    source: 'manual',
+    scope: ['shared-context-layer'],
+  });
+  const gotchaNode = makeNode({
+    cid: 'gotcha-cid',
+    summary: 'Gotcha: duplicate memory can confuse agents',
+    content: 'Conflicting duplicate entries should be resolved.',
+    kind: 'gotcha',
+    tier: 'L3',
+    trust: 'individual',
+    source: 'manual',
+    scope: ['shared-context-layer'],
+  });
+
+  const db = new FakeDb({
+    conflictEdges: [
+      {
+        out_cid: supportNode.cid,
+        out_content: supportNode.content,
+        out_summary: supportNode.summary,
+        out_tier: supportNode.tier,
+        out_trust: supportNode.trust,
+        out_kind: supportNode.kind,
+        out_source: supportNode.source,
+        out_author: supportNode.author,
+        out_scope: supportNode.scope,
+        out_occurred_at: supportNode.occurred_at,
+        out_namespace: supportNode.namespace,
+        in_cid: decisionNode.cid,
+        in_content: decisionNode.content,
+        in_summary: decisionNode.summary,
+        in_tier: decisionNode.tier,
+        in_trust: decisionNode.trust,
+        in_kind: decisionNode.kind,
+        in_source: decisionNode.source,
+        in_author: decisionNode.author,
+        in_scope: decisionNode.scope,
+        in_occurred_at: decisionNode.occurred_at,
+        in_namespace: decisionNode.namespace,
+        similarity: 0.99,
+        is_duplicate: true,
+        detected_at: decisionNode.occurred_at,
+      },
+      {
+        out_cid: decisionNode.cid,
+        out_content: decisionNode.content,
+        out_summary: decisionNode.summary,
+        out_tier: decisionNode.tier,
+        out_trust: decisionNode.trust,
+        out_kind: decisionNode.kind,
+        out_source: decisionNode.source,
+        out_author: decisionNode.author,
+        out_scope: decisionNode.scope,
+        out_occurred_at: decisionNode.occurred_at,
+        out_namespace: decisionNode.namespace,
+        in_cid: gotchaNode.cid,
+        in_content: gotchaNode.content,
+        in_summary: gotchaNode.summary,
+        in_tier: gotchaNode.tier,
+        in_trust: gotchaNode.trust,
+        in_kind: gotchaNode.kind,
+        in_source: gotchaNode.source,
+        in_author: gotchaNode.author,
+        in_scope: gotchaNode.scope,
+        in_occurred_at: gotchaNode.occurred_at,
+        in_namespace: gotchaNode.namespace,
+        similarity: 0.9,
+        is_duplicate: false,
+        detected_at: gotchaNode.occurred_at,
+      },
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+  });
+
+  const filtered = await getConflicts();
+  assert.deepEqual(filtered.conflicts.map(item => item.node_a.cid), ['decision-cid']);
+
+  const full = await getConflicts({ include_support_tooling: true });
+  assert.equal(full.conflicts.length, 2);
 });
 
 test('getReviewQueue supports since filtering for current actionable work', async () => {

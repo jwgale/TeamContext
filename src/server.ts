@@ -1677,6 +1677,35 @@ async function main() {
               return;
             }
 
+            const observationContent = `Pilot observation (${category}): ${note}`;
+            const duplicateWindowStart = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+            const recentObservations = await getRecentEntries({
+              limit: 100,
+              namespace,
+              access_max: access,
+              since: duplicateWindowStart,
+              scope: ['pilot', 'observations', category],
+              kind: 'insight',
+            });
+            const duplicate = recentObservations.find(entry =>
+              entry.author === author &&
+              entry.namespace === namespace &&
+              entry.content === observationContent &&
+              entry.trust !== 'stale'
+            );
+
+            if (duplicate) {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                ok: true,
+                cid: duplicate.cid,
+                category,
+                deduped: true,
+                warnings: ['Skipped duplicate pilot observation from the last 24 hours'],
+              }));
+              return;
+            }
+
             const result = await recordContext({
               author,
               kind: 'insight',
@@ -1684,7 +1713,7 @@ async function main() {
               namespace,
               access,
               scope: Array.from(new Set(['pilot', 'observations', category, ...scope])),
-              content: `Pilot observation (${category}): ${note}`,
+              content: observationContent,
             });
 
             res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1922,6 +1951,7 @@ async function main() {
         // New session (or unknown session ID after restart) — create fresh
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => crypto.randomUUID(),
+          enableJsonResponse: true,
         });
 
         const server = createMcpServer();

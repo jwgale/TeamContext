@@ -722,6 +722,48 @@ function qualitySignals(node: ContextNode, matchedScope: string[]): { score: num
   return { score, reasons };
 }
 
+function isSupportTelemetryEntry(node: ContextNode): boolean {
+  const scope = node.scope || [];
+  if (scope.includes('observations')) return true;
+  if (scope.includes('weekly-report')) return true;
+  if (scope.includes('pilot') && scope.includes('execution')) return true;
+  return false;
+}
+
+function isSupportToolingEntry(node: ContextNode): boolean {
+  if (isSupportTelemetryEntry(node)) return true;
+  if (node.source === 'git_commit') return true;
+
+  const summary = `${node.summary || ''}\n${node.content || ''}`;
+  if (/^(phase \d+ .* tranche:|phase \d+ completion:|complete phase \d+|pilot weekly report for |likely test noise active:|stale-prone active:|review queue:|trace backlog:)/im.test(summary)) {
+    return true;
+  }
+
+  return false;
+}
+
+function isSupportTelemetryFocusedQuery(opts: {
+  query: string;
+  scope?: string[];
+}): boolean {
+  const query = opts.query.toLowerCase();
+  const expandedScope = new Set(expandScopeForQuery(opts.scope || []));
+
+  if (
+    expandedScope.has('observations') ||
+    expandedScope.has('pilot') ||
+    expandedScope.has('weekly-report') ||
+    expandedScope.has('helped') ||
+    expandedScope.has('hurt') ||
+    expandedScope.has('false_positive') ||
+    expandedScope.has('missing_context')
+  ) {
+    return true;
+  }
+
+  return /\b(observation|observations|pilot|weekly report|weekly-report|helped|hurt|false positive|missing context|cleanup|promotion)\b/.test(query);
+}
+
 export async function recordContext(input: ContextNodeInput): Promise<{ cid: string; conflicts: ConflictPair[]; warnings: string[] }> {
   const now = new Date().toISOString();
   const warnings: string[] = [];
@@ -1061,6 +1103,9 @@ export async function queryContextDetailed(opts: {
   if (!results || results.length === 0) return [];
 
   const useSemanticRanking = queryEmbedding.length > 0;
+  const hasExplicitSourceControls = !!((opts.sources && opts.sources.length > 0) || (opts.exclude_sources && opts.exclude_sources.length > 0));
+  const broadDefaultFilter = retrievalMode !== 'full' && !hasExplicitSourceControls;
+  const supportTelemetryFocusedQuery = isSupportTelemetryFocusedQuery(opts);
 
   // Rank semantically when embeddings are available, otherwise degrade to lexical matching.
   const scopedQuery = opts.scope && opts.scope.length > 0 ? new Set(expandScopeForQuery(opts.scope)) : null;
@@ -1096,7 +1141,28 @@ export async function queryContextDetailed(opts: {
         return item.lexical_score > 0;
       }
       return item.score > 0;
-    })
+    });
+
+  const preferred = scored.filter(item => {
+    if (!broadDefaultFilter) return true;
+    if (item.node.source === 'git_commit') return false;
+    if (isSupportTelemetryEntry(item.node) && !supportTelemetryFocusedQuery) return false;
+    return true;
+  });
+
+  const nonTelemetryFallback = scored.filter(item => {
+    if (!broadDefaultFilter) return true;
+    if (isSupportTelemetryEntry(item.node) && !supportTelemetryFocusedQuery) return false;
+    return true;
+  });
+
+  const filtered = broadDefaultFilter
+    ? preferred.length > 0
+      ? preferred
+      : nonTelemetryFallback
+    : scored;
+
+  const ranked = filtered
     .sort((a, b) => b.score - a.score)
     .slice(0, limit);
 
@@ -1114,12 +1180,12 @@ export async function queryContextDetailed(opts: {
     {
       ts: new DateTime(new Date().toISOString()),
       query: opts.query,
-      count: scored.length,
+      count: ranked.length,
       elapsed,
     }
   );
 
-  return scored;
+  return ranked;
 }
 
 export async function queryContext(opts: {
@@ -1252,6 +1318,7 @@ export async function getConflicts(opts?: {
   namespace?: string;
   scope?: string[];
   include_resolved?: boolean;
+  include_support_tooling?: boolean;
 }): Promise<{
   conflicts: Array<{
     node_a: ContextNode;
@@ -1266,10 +1333,10 @@ export async function getConflicts(opts?: {
   // Query conflict edges with full node data
   const [edges] = await db.query<[any[]]>(
     `SELECT *, in.cid AS in_cid, in.content AS in_content, in.summary AS in_summary,
-            in.tier AS in_tier, in.trust AS in_trust, in.kind AS in_kind,
+            in.tier AS in_tier, in.trust AS in_trust, in.kind AS in_kind, in.source AS in_source,
             in.author AS in_author, in.scope AS in_scope, in.occurred_at AS in_occurred_at, in.namespace AS in_namespace,
             out.cid AS out_cid, out.content AS out_content, out.summary AS out_summary,
-            out.tier AS out_tier, out.trust AS out_trust, out.kind AS out_kind,
+            out.tier AS out_tier, out.trust AS out_trust, out.kind AS out_kind, out.source AS out_source,
             out.author AS out_author, out.scope AS out_scope, out.occurred_at AS out_occurred_at, out.namespace AS out_namespace
      FROM conflicts_with
      ORDER BY similarity DESC
@@ -1299,6 +1366,37 @@ export async function getConflicts(opts?: {
           (s: string) => inScope.includes(s) || outScope.includes(s)
         );
         if (!hasOverlap) return false;
+      }
+
+      if (!opts?.include_support_tooling) {
+        const nodeA = {
+          cid: edge.out_cid,
+          content: edge.out_content,
+          summary: edge.out_summary,
+          tier: edge.out_tier,
+          trust: edge.out_trust,
+          kind: edge.out_kind,
+          author: edge.out_author,
+          scope: edge.out_scope || [],
+          namespace: edge.out_namespace || 'default',
+          occurred_at: edge.out_occurred_at,
+          source: edge.out_source || 'manual',
+        } as ContextNode;
+        const nodeB = {
+          cid: edge.in_cid,
+          content: edge.in_content,
+          summary: edge.in_summary,
+          tier: edge.in_tier,
+          trust: edge.in_trust,
+          kind: edge.in_kind,
+          author: edge.in_author,
+          scope: edge.in_scope || [],
+          namespace: edge.in_namespace || 'default',
+          occurred_at: edge.in_occurred_at,
+          source: edge.in_source || 'manual',
+        } as ContextNode;
+
+        if (isSupportToolingEntry(nodeA) || isSupportToolingEntry(nodeB)) return false;
       }
       return true;
     })
