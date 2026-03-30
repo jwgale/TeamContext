@@ -77,6 +77,33 @@ impl Tier {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Namespace {
+    Default,
+    Team,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Access {
+    Public,
+    Internal,
+    Confidential,
+    Restricted,
+}
+
+impl Access {
+    pub fn rank(self) -> u8 {
+        match self {
+            Access::Public => 0,
+            Access::Internal => 1,
+            Access::Confidential => 2,
+            Access::Restricted => 3,
+        }
+    }
+}
+
 /// A context node in the SCL system.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ContextNode {
@@ -84,6 +111,8 @@ pub struct ContextNode {
     pub tier: Tier,
     pub trust: Trust,
     pub scope: u8,         // simplified: scope as a bitmask (up to 8 scopes)
+    pub namespace: Namespace,
+    pub access: Access,
     pub votes: u8,         // number of agents that have endorsed this node
     pub author: u8,        // agent ID that created this node
     pub superseded_by: Option<u8>, // ID of node that supersedes this one
@@ -91,11 +120,24 @@ pub struct ContextNode {
 
 impl ContextNode {
     pub fn new(id: u8, tier: Tier, scope: u8, author: u8) -> Self {
+        Self::new_scoped(id, tier, scope, author, Namespace::Default, Access::Internal)
+    }
+
+    pub fn new_scoped(
+        id: u8,
+        tier: Tier,
+        scope: u8,
+        author: u8,
+        namespace: Namespace,
+        access: Access,
+    ) -> Self {
         ContextNode {
             id,
             tier,
             trust: tier.default_trust(),
             scope,
+            namespace,
+            access,
             votes: 1, // author implicitly votes for their own node
             author,
             superseded_by: None,

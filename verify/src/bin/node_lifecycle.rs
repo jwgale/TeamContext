@@ -121,6 +121,19 @@ impl Model for SclLifecycle {
 
         match action {
             Action::Record { agent, tier, scope } => {
+                if tier == Tier::L0 {
+                    let new_node_id = state.next_id;
+                    for existing in state.nodes.iter_mut() {
+                        if existing.tier == Tier::L0
+                            && existing.trust.is_active()
+                            && (existing.scope & scope) != 0
+                        {
+                            existing.trust = Trust::Stale;
+                            existing.superseded_by = Some(new_node_id);
+                        }
+                    }
+                }
+
                 let node = ContextNode::new(state.next_id, tier, scope, agent);
                 state.nodes.push(node);
                 state.next_id += 1;
@@ -145,17 +158,32 @@ impl Model for SclLifecycle {
             }
 
             Action::Supersede { agent, old_id, new_tier, scope } => {
+                let new_node_id = state.next_id;
+
+                if new_tier == Tier::L0 {
+                    for existing in state.nodes.iter_mut() {
+                        if existing.id != old_id
+                            && existing.tier == Tier::L0
+                            && existing.trust.is_active()
+                            && (existing.scope & scope) != 0
+                        {
+                            existing.trust = Trust::Stale;
+                            existing.superseded_by = Some(new_node_id);
+                        }
+                    }
+                }
+
                 if let Some(old_node) = state.nodes.iter_mut().find(|n| n.id == old_id) {
                     if !old_node.trust.is_active() {
                         return None;
                     }
                     old_node.trust = Trust::Stale;
-                    old_node.superseded_by = Some(state.next_id);
+                    old_node.superseded_by = Some(new_node_id);
                 } else {
                     return None;
                 }
 
-                let new_node = ContextNode::new(state.next_id, new_tier, scope, agent);
+                let new_node = ContextNode::new(new_node_id, new_tier, scope, agent);
                 state.nodes.push(new_node);
                 state.next_id += 1;
             }
@@ -268,12 +296,7 @@ fn main() {
     println!("  Quorum threshold: {}", QUORUM_THRESHOLD);
     println!();
 
-    let model = SclLifecycle {
-        agent_count: MAX_AGENTS,
-        scopes: vec![0b01, 0b10],
-        // L0 tests scope uniqueness, L3 tests voting/promotion
-        tiers: vec![Tier::L0, Tier::L3],
-    };
+    let model = build_model();
 
     println!("  (reduced bounds: {} agents, {} max nodes to limit memory)", MAX_AGENTS, MAX_NODES);
 
@@ -290,8 +313,33 @@ fn main() {
     println!("\n=== Verification complete ===");
 }
 
+fn build_model() -> SclLifecycle {
+    SclLifecycle {
+        agent_count: MAX_AGENTS,
+        scopes: vec![0b01, 0b10],
+        // L0 tests scope uniqueness, L3 tests voting/promotion
+        tiers: vec![Tier::L0, Tier::L3],
+    }
+}
+
 fn num_cpus() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_lifecycle_model_properties_hold() {
+        let checker = build_model()
+            .checker()
+            .threads(1)
+            .spawn_bfs()
+            .join();
+
+        checker.assert_properties();
+    }
 }

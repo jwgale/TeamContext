@@ -42,6 +42,7 @@ enum SclState {
         known_nodes: Vec<(u8, Trust)>,
         has_recorded: bool,
         has_voted: bool,
+        has_staled: bool,
     },
 }
 
@@ -69,6 +70,7 @@ impl Actor for SclActor {
                     known_nodes: Vec::new(),
                     has_recorded: true,
                     has_voted: false,
+                    has_staled: false,
                 }
             }
         }
@@ -111,7 +113,48 @@ fn handle_coordinator(
 
             let state = state.to_mut();
             if let SclState::Coordinator { nodes, next_id } = state {
+                if let Some(existing) = nodes.iter_mut().find(|n| {
+                    n.tier == tier
+                        && n.scope == scope
+                        && n.trust.is_active()
+                }) {
+                    if existing.votes < MAX_AGENTS {
+                        existing.votes += 1;
+                        if existing.votes >= QUORUM_THRESHOLD
+                            && (existing.trust == Trust::Tentative || existing.trust == Trust::Individual)
+                        {
+                            existing.trust = Trust::Consensus;
+                        }
+                    }
+
+                    let node_id = existing.id;
+                    let trust = existing.trust;
+                    o.send(src, Msg::RecordConfirm { node_id });
+
+                    for i in 1..=agent_count {
+                        let peer = Id::from(i);
+                        if peer != src {
+                            o.send(peer, Msg::Broadcast { node_id, trust });
+                        }
+                    }
+                    return;
+                }
+
                 let agent_idx: usize = src.into();
+                let new_node_id = *next_id;
+
+                if tier == Tier::L0 {
+                    for existing in nodes.iter_mut() {
+                        if existing.tier == Tier::L0
+                            && existing.trust.is_active()
+                            && (existing.scope & scope) != 0
+                        {
+                            existing.trust = Trust::Stale;
+                            existing.superseded_by = Some(new_node_id);
+                        }
+                    }
+                }
+
                 let node = ContextNode::new(*next_id, tier, scope, agent_idx as u8);
                 let node_id = *next_id;
                 nodes.push(node);
@@ -211,16 +254,17 @@ fn handle_agent(
 
         Msg::StaleConfirm { node_id } => {
             let state = state.to_mut();
-            if let SclState::Agent { known_nodes, .. } = state {
+            if let SclState::Agent { known_nodes, has_staled, .. } = state {
                 if let Some(entry) = known_nodes.iter_mut().find(|e| e.0 == node_id) {
                     entry.1 = Trust::Stale;
                 }
+                *has_staled = true;
             }
         }
 
         Msg::Broadcast { node_id, trust } => {
             let state = state.to_mut();
-            if let SclState::Agent { known_nodes, has_voted, .. } = state {
+            if let SclState::Agent { known_nodes, has_voted, has_staled, .. } = state {
                 if let Some(entry) = known_nodes.iter_mut().find(|e| e.0 == node_id) {
                     entry.1 = trust;
                 } else {
@@ -230,6 +274,9 @@ fn handle_agent(
                 if !*has_voted && trust.is_active() {
                     o.send(coordinator_id, Msg::VoteRequest { node_id });
                     *has_voted = true;
+                } else if !*has_staled && trust == Trust::Consensus {
+                    o.send(coordinator_id, Msg::StaleRequest { node_id });
+                    *has_staled = true;
                 }
             }
         }
@@ -248,8 +295,6 @@ fn coordinator_nodes(state: &[Arc<SclState>]) -> Option<&Vec<ContextNode>> {
 
 fn main() {
     println!("=== SCL Multi-Agent Verification ===\n");
-
-    let coordinator_id = Id::from(0);
     let agent_count: usize = 2;
 
     println!("Configuration:");
@@ -259,85 +304,7 @@ fn main() {
     println!("  Quorum threshold: {}", QUORUM_THRESHOLD);
     println!();
 
-    let model = ActorModel::new((), ())
-        .actor(SclActor::Coordinator { agent_count })
-        .actor(SclActor::Agent {
-            record_tier: Tier::L3,
-            scope: 0b01,
-            coordinator_id,
-        })
-        .actor(SclActor::Agent {
-            record_tier: Tier::L3,
-            scope: 0b01,
-            coordinator_id,
-        })
-        // Ordered non-duplicating network — minimal state space.
-        // Unordered duplicating (default) caused OOM even with 1 agent.
-        .init_network(Network::new_unordered_nonduplicating([]))
-        .lossy_network(LossyNetwork::No)
-        // SAFETY: No duplicate node IDs in coordinator
-        .property(Expectation::Always, "coordinator_no_duplicate_ids",
-            |_, state| {
-                if let Some(nodes) = coordinator_nodes(&state.actor_states) {
-                    let ids: Vec<u8> = nodes.iter().map(|n| n.id).collect();
-                    let unique: std::collections::HashSet<u8> = ids.iter().copied().collect();
-                    ids.len() == unique.len()
-                } else {
-                    false
-                }
-            })
-        // SAFETY: Superseded nodes in coordinator are stale
-        .property(Expectation::Always, "coordinator_stale_consistency",
-            |_, state| {
-                if let Some(nodes) = coordinator_nodes(&state.actor_states) {
-                    nodes.iter().all(|n| {
-                        if n.superseded_by.is_some() {
-                            n.trust == Trust::Stale
-                        } else {
-                            true
-                        }
-                    })
-                } else {
-                    false
-                }
-            })
-        // SAFETY: Votes never exceed total actor count
-        .property(Expectation::Always, "votes_bounded",
-            |_, state| {
-                if let Some(nodes) = coordinator_nodes(&state.actor_states) {
-                    nodes.iter().all(|n| n.votes <= MAX_AGENTS)
-                } else {
-                    false
-                }
-            })
-        // LIVENESS: At least one agent discovers a node
-        .property(Expectation::Sometimes, "agent_discovers_node",
-            |_, state| {
-                state.actor_states.iter().skip(1).any(|s| {
-                    if let SclState::Agent { known_nodes, .. } = s.as_ref() {
-                        !known_nodes.is_empty()
-                    } else {
-                        false
-                    }
-                })
-            })
-        // LIVENESS: A node can reach consensus via voting
-        .property(Expectation::Sometimes, "consensus_achieved",
-            |_, state| {
-                if let Some(nodes) = coordinator_nodes(&state.actor_states) {
-                    nodes.iter().any(|n| n.trust == Trust::Consensus)
-                } else {
-                    false
-                }
-            })
-        // Bound state space to prevent OOM
-        // 2 agents each send RecordRequest on start (2 msgs), coordinator
-        // responds with confirm + broadcast per record (2 msgs each = 4 more),
-        // agents then send VoteRequests (2 more). Need room for the full cycle.
-        .within_boundary(|_, state| {
-            state.network.len() <= 6
-        })
-        ;
+    let model = build_model(Tier::L3, 0b01);
 
     println!("Running BFS model checker (reliable network)...\n");
 
@@ -352,8 +319,149 @@ fn main() {
     println!("\n=== Verification complete ===");
 }
 
-fn num_cpus() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+fn build_model(record_tier: Tier, scope: u8) -> ActorModel<SclActor, (), ()> {
+    let coordinator_id = Id::from(0);
+    let agent_count: usize = 2;
+
+    let model = ActorModel::new((), ())
+        .actor(SclActor::Coordinator { agent_count })
+        .actor(SclActor::Agent {
+            record_tier,
+            scope,
+            coordinator_id,
+        })
+        .actor(SclActor::Agent {
+            record_tier,
+            scope,
+            coordinator_id,
+        })
+        // Ordered non-duplicating network — minimal state space.
+        .init_network(Network::new_unordered_nonduplicating([]))
+        .lossy_network(LossyNetwork::No)
+        .property(Expectation::Always, "coordinator_no_duplicate_ids",
+            |_, state| {
+                if let Some(nodes) = coordinator_nodes(&state.actor_states) {
+                    let ids: Vec<u8> = nodes.iter().map(|n| n.id).collect();
+                    let unique: std::collections::HashSet<u8> = ids.iter().copied().collect();
+                    ids.len() == unique.len()
+                } else {
+                    false
+                }
+            })
+        .property(Expectation::Always, "coordinator_stale_consistency",
+            |_, state| {
+                if let Some(nodes) = coordinator_nodes(&state.actor_states) {
+                    nodes.iter().all(|n| {
+                        if n.superseded_by.is_some() {
+                            n.trust == Trust::Stale
+                        } else {
+                            true
+                        }
+                    })
+                } else {
+                    false
+                }
+            })
+        .property(Expectation::Always, "votes_bounded",
+            |_, state| {
+                if let Some(nodes) = coordinator_nodes(&state.actor_states) {
+                    nodes.iter().all(|n| n.votes <= MAX_AGENTS)
+                } else {
+                    false
+                }
+            })
+        .property(Expectation::Always, "coordinator_no_duplicate_active_records",
+            |_, state| {
+                if let Some(nodes) = coordinator_nodes(&state.actor_states) {
+                    let active: Vec<&ContextNode> = nodes.iter().filter(|n| n.trust.is_active()).collect();
+                    for i in 0..active.len() {
+                        for j in (i + 1)..active.len() {
+                            if active[i].tier == active[j].tier && active[i].scope == active[j].scope {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
+        .property(Expectation::Always, "unique_active_l0_per_scope",
+            |_, state| {
+                if let Some(nodes) = coordinator_nodes(&state.actor_states) {
+                    let active_l0: Vec<&ContextNode> = nodes.iter()
+                        .filter(|n| n.tier == Tier::L0 && n.trust.is_active())
+                        .collect();
+
+                    for i in 0..active_l0.len() {
+                        for j in (i + 1)..active_l0.len() {
+                            if active_l0[i].scope & active_l0[j].scope != 0 {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
+        .property(Expectation::Sometimes, "agent_discovers_node",
+            |_, state| {
+                state.actor_states.iter().skip(1).any(|s| {
+                    if let SclState::Agent { known_nodes, .. } = s.as_ref() {
+                        !known_nodes.is_empty()
+                    } else {
+                        false
+                    }
+                })
+            })
+        .within_boundary(|_, state| state.network.len() <= 6);
+
+    if record_tier == Tier::L3 {
+        model.property(Expectation::Sometimes, "consensus_achieved",
+            |_, state| {
+                if let Some(nodes) = coordinator_nodes(&state.actor_states) {
+                    nodes.iter().any(|n| n.trust == Trust::Consensus)
+                } else {
+                    false
+                }
+            })
+            .property(Expectation::Sometimes, "stale_achieved",
+                |_, state| {
+                    if let Some(nodes) = coordinator_nodes(&state.actor_states) {
+                        nodes.iter().any(|n| n.trust == Trust::Stale)
+                    } else {
+                        false
+                    }
+                })
+    } else {
+        model
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_agent_l3_model_properties_hold() {
+        let checker = build_model(Tier::L3, 0b01)
+            .checker()
+            .threads(1)
+            .spawn_bfs()
+            .join();
+
+        checker.assert_properties();
+    }
+
+    #[test]
+    fn multi_agent_l0_uniqueness_properties_hold() {
+        let checker = build_model(Tier::L0, 0b01)
+            .checker()
+            .threads(1)
+            .spawn_bfs()
+            .join();
+
+        checker.assert_properties();
+    }
 }
