@@ -19,6 +19,33 @@ async function waitForHealth(url: string, timeoutMs = 10000): Promise<void> {
   throw new Error(`Timed out waiting for ${url}`);
 }
 
+type JsonRpcResponse = {
+  result?: any;
+  error?: { code?: number; message?: string };
+};
+
+async function mcpPost(
+  body: Record<string, unknown>,
+  sessionId?: string
+): Promise<{ json: JsonRpcResponse; sessionId?: string; contentType: string | null }> {
+  const res = await fetch(`${BASE_URL}/mcp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+
+  const json = await res.json() as JsonRpcResponse;
+  return {
+    json,
+    sessionId: res.headers.get('mcp-session-id') || sessionId || undefined,
+    contentType: res.headers.get('content-type'),
+  };
+}
+
 test('server smoke endpoints are reachable', async () => {
   const child = spawn('node', ['dist/server.js'], {
     cwd: process.cwd(),
@@ -362,6 +389,126 @@ test('server smoke endpoints are reachable', async () => {
     };
     const reviewAction = await reviewActionRes.json() as { error: string };
     const promoteAdmin = await promoteAdminRes.json() as { error: string };
+
+    const initMcp = await mcpPost({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'smoke-test', version: '1.0.0' },
+      },
+    });
+    assert.equal(initMcp.contentType?.includes('application/json'), true);
+    assert.equal(initMcp.json.error, undefined);
+    assert.ok(initMcp.json.result);
+    assert.ok(initMcp.sessionId);
+
+    const mcpSessionId = initMcp.sessionId!;
+
+    const listToolsMcp = await mcpPost({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/list',
+      params: {},
+    }, mcpSessionId);
+    assert.equal(listToolsMcp.contentType?.includes('application/json'), true);
+    assert.equal(listToolsMcp.json.error, undefined);
+    const toolNames = ((listToolsMcp.json.result?.tools || []) as Array<{ name: string }>).map(tool => tool.name);
+    assert.ok(toolNames.includes('context_record'));
+    assert.ok(toolNames.includes('context_query'));
+    assert.ok(toolNames.includes('context_status'));
+    assert.ok(toolNames.includes('context_init'));
+    assert.ok(toolNames.includes('context_update'));
+
+    const recordMcp = await mcpPost({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'context_record',
+        arguments: {
+          author: 'mcp-smoke',
+          kind: 'decision',
+          source: 'manual',
+          content: 'Decision: use shared context handoff summaries so agent sessions can collaborate more effectively.',
+          scope: ['shared-context-layer', 'mcp-smoke'],
+        },
+      },
+    }, mcpSessionId);
+    const recordText = recordMcp.json.result?.content?.[0]?.text || '';
+    assert.match(recordText, /Context recorded\. CID:/);
+    const recordedCid = String(recordText.match(/CID:\s+([a-f0-9]+)/)?.[1] || '');
+    assert.ok(recordedCid.length > 0);
+
+    const queryMcp = await mcpPost({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'context_query',
+        arguments: {
+          query: 'shared context handoff summaries',
+          scope: ['mcp-smoke'],
+          retrieval_mode: 'durable',
+          limit: 3,
+          explain: true,
+        },
+      },
+    }, mcpSessionId);
+    const queryText = queryMcp.json.result?.content?.[0]?.text || '';
+    assert.match(queryText, /Found \d+ results:/);
+    assert.match(queryText, /shared context handoff summaries/i);
+
+    const statusMcp = await mcpPost({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'context_status',
+        arguments: {
+          scope: ['mcp-smoke'],
+        },
+      },
+    }, mcpSessionId);
+    const statusText = statusMcp.json.result?.content?.[0]?.text || '';
+    assert.match(statusText, /Recent Decisions/);
+    assert.match(statusText, /shared context handoff summaries/i);
+
+    const initSessionMcp = await mcpPost({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: {
+        name: 'context_init',
+        arguments: {
+          agent: 'mcp-smoke',
+          scope: ['mcp-smoke'],
+        },
+      },
+    }, mcpSessionId);
+    const initText = initSessionMcp.json.result?.content?.[0]?.text || '';
+    assert.match(initText, /Shared Context — Session Init/);
+    assert.match(initText, /Recent Decisions/);
+    assert.match(initText, /shared context handoff summaries/i);
+
+    const updateMcp = await mcpPost({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: {
+        name: 'context_update',
+        arguments: {
+          target: recordedCid,
+          action: 'stale',
+          author: 'mcp-smoke',
+          reason: 'cleanup smoke test context',
+        },
+      },
+    }, mcpSessionId);
+    const updateText = updateMcp.json.result?.content?.[0]?.text || '';
+    assert.match(updateText, /marked stale|stale/i);
 
     assert.equal(health.status, 'ok');
     assert.equal(doctor.ok, true);
