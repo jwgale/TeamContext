@@ -5,14 +5,17 @@ import {
   __resetEngineTestDeps,
   __setEngineTestDeps,
   __summarizeContentForTest,
+  classifyCurationPolicy,
   getConflicts,
   getReviewQueue,
   getStatus,
+  getStoreHealth,
   getVotingSignals,
   getRecentEntries,
   initSession,
   queryContext,
   queryContextDetailed,
+  queryContextGuidance,
   recordContext,
   resummarizeEntries,
   resolveConflict,
@@ -45,6 +48,14 @@ class FakeDb {
 
       if (sql.includes('cid = $cid')) {
         results = results.filter(node => node.cid === params.cid);
+      }
+
+      if (sql.includes('cid != $cid')) {
+        results = results.filter(node => node.cid !== params.cid);
+      }
+
+      if (sql.includes('namespace = $namespace')) {
+        results = results.filter(node => (node.namespace || 'default') === params.namespace);
       }
 
       if (sql.includes("tier = 'L2'")) {
@@ -131,11 +142,21 @@ class FakeDb {
       return [this.conflictEdges as T];
     }
 
-    if (sql.startsWith('UPDATE $id SET trust =')) {
+    if (sql.startsWith('UPDATE $id SET')) {
       const id = params.id as string;
       const node = this.contextNodes.find(entry => entry.id === id);
-      if (node && typeof params.trust === 'string') {
-        node.trust = params.trust as Trust;
+      if (node) {
+        if (sql.includes("trust = 'stale'")) {
+          node.trust = 'stale';
+        } else if (typeof params.trust === 'string') {
+          node.trust = params.trust as Trust;
+        }
+        if (typeof params.success_count === 'number') {
+          node.success_count = params.success_count;
+        }
+        if (typeof params.fail_count === 'number') {
+          node.fail_count = params.fail_count;
+        }
       }
       return [[] as T];
     }
@@ -148,12 +169,57 @@ class FakeDb {
       return [[] as T];
     }
 
+    if (sql.startsWith('CREATE context_node SET') || sql.startsWith('CREATE context_node CONTENT')) {
+      const row = (sql.includes('CONTENT') && params.row && typeof params.row === 'object')
+        ? params.row as Record<string, unknown>
+        : params;
+      const id = `context_node:${row.cid || this.contextNodes.length}`;
+      const node: ContextNode = {
+        id,
+        cid: String(row.cid || ''),
+        content: String(row.content || ''),
+        summary: String(row.summary || ''),
+        embedding: Array.isArray(row.embedding) ? row.embedding as number[] : [],
+        tier: row.tier as ContextNode['tier'],
+        trust: row.trust as Trust,
+        kind: row.kind as ContextNode['kind'],
+        author: String(row.author || ''),
+        source: row.source as ContextNode['source'],
+        occurred_at: typeof row.occurred_at === 'string'
+          ? row.occurred_at
+          : new Date().toISOString(),
+        ingested_at: typeof row.ingested_at === 'string'
+          ? row.ingested_at
+          : new Date().toISOString(),
+        scope: Array.isArray(row.scope) ? row.scope as string[] : [],
+        namespace: String(row.namespace || 'default'),
+        expiry: null,
+        access_level: (row.access_level as ContextNode['access_level']) || 'internal',
+        when_to_use: (row.when_to_use as string | null) ?? null,
+        steps: (row.steps as string | null) ?? null,
+        failure_modes: (row.failure_modes as string | null) ?? null,
+        evidence_cids: Array.isArray(row.evidence_cids) ? row.evidence_cids as string[] : [],
+        success_count: typeof row.success_count === 'number' ? row.success_count : 0,
+        fail_count: typeof row.fail_count === 'number' ? row.fail_count : 0,
+      };
+      this.contextNodes.push(node);
+      return [[{ ...node }] as T];
+    }
+
     if (sql.startsWith('CREATE audit_log')) {
       this.auditLogs.push({ sql, ...params });
       return [[] as T];
     }
 
     if (sql.startsWith('CREATE context_view')) {
+      return [[] as T];
+    }
+
+    if (sql.startsWith('RELATE ')) {
+      return [[] as T];
+    }
+
+    if (sql.includes('scope_cooccurrence') || sql.includes('scope_alias')) {
       return [[] as T];
     }
 
@@ -179,6 +245,12 @@ function makeNode(overrides: Partial<ContextNode> = {}): ContextNode {
     namespace: 'default',
     expiry: null,
     access_level: 'internal',
+    when_to_use: null,
+    steps: null,
+    failure_modes: null,
+    evidence_cids: [],
+    success_count: 0,
+    fail_count: 0,
     ...overrides,
   };
 }
@@ -1394,4 +1466,311 @@ test('getRecentEntries can include stale entries for admin workflows', async () 
 
   assert.deepEqual(filtered.map(entry => entry.cid), ['live-cid']);
   assert.deepEqual(inclusive.map(entry => entry.cid), ['stale-cid', 'live-cid']);
+});
+
+// --- A–C: procedure kind, guidance serve, store health, anti-condense ---
+
+test('procedure kind records and infers L1 tier', async () => {
+  const db = new FakeDb();
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+    generateEmbedding: async () => [0.1, 0.2, 0.3],
+  });
+
+  const result = await recordContext({
+    content: 'Procedure: run the deploy checklist before promoting to production environments carefully.',
+    kind: 'procedure',
+    author: 'tester',
+    source: 'manual',
+    when_to_use: 'Before production deploys',
+    steps: '1. Run tests\n2. Check health\n3. Promote',
+    failure_modes: 'Skipping health check causes rollback storms',
+    scope: ['deploy'],
+  });
+
+  assert.ok(result.cid);
+  const stored = db.contextNodes.find(n => n.cid === result.cid);
+  assert.ok(stored);
+  assert.equal(stored!.kind, 'procedure');
+  assert.equal(stored!.tier, 'L1');
+  assert.equal(stored!.when_to_use, 'Before production deploys');
+  assert.equal(stored!.success_count, 0);
+
+  const policy = classifyCurationPolicy(stored!);
+  // individual (L1 default is consensus actually via inferTrust) + durable source
+  // L1 → consensus trust, durable kind + durable source → durable
+  assert.equal(policy.policy, 'durable');
+});
+
+test('promote procedure to consensus without outcome fails outcome gate', async () => {
+  const proc = makeNode({
+    id: 'context_node:proc1',
+    cid: 'proc-cid-1',
+    kind: 'procedure',
+    tier: 'L1',
+    trust: 'individual',
+    content: 'Procedure for rolling back failed deploys using canary health signals carefully.',
+    summary: 'Rollback procedure using canary health signals',
+    success_count: 0,
+  });
+  const db = new FakeDb({ contextNodes: [proc] });
+  __setEngineTestDeps({ getDb: async () => db as never });
+
+  const result = await updateContext({
+    target: 'proc-cid-1',
+    action: 'promote',
+    new_trust: 'consensus',
+    author: 'tester',
+  });
+
+  assert.equal(result.success, false);
+  assert.match(result.message, /outcome gate|outcome=success|outcome=human/i);
+  assert.equal(proc.trust, 'individual');
+});
+
+test('promote procedure to consensus with outcome success increments success_count', async () => {
+  const proc = makeNode({
+    id: 'context_node:proc2',
+    cid: 'proc-cid-2',
+    kind: 'procedure',
+    tier: 'L1',
+    trust: 'individual',
+    content: 'Procedure for rolling back failed deploys using canary health signals carefully.',
+    summary: 'Rollback procedure using canary health signals',
+    success_count: 1,
+  });
+  const db = new FakeDb({ contextNodes: [proc] });
+  __setEngineTestDeps({ getDb: async () => db as never });
+
+  const result = await updateContext({
+    target: 'proc-cid-2',
+    action: 'promote',
+    new_trust: 'consensus',
+    outcome: 'success',
+    evidence: 'https://ci.example/job/42',
+    author: 'tester',
+  });
+
+  assert.equal(result.success, true);
+  assert.equal(proc.trust, 'consensus');
+  assert.equal(proc.success_count, 2);
+  assert.match(result.message, /success_count=2/);
+});
+
+test('promote procedure tentative to individual without outcome succeeds', async () => {
+  const proc = makeNode({
+    id: 'context_node:proc3',
+    cid: 'proc-cid-3',
+    kind: 'procedure',
+    tier: 'L1',
+    trust: 'tentative',
+    content: 'Draft procedure for database migration dry-runs before applying schema changes.',
+    summary: 'DB migration dry-run procedure',
+    success_count: 0,
+  });
+  const db = new FakeDb({ contextNodes: [proc] });
+  __setEngineTestDeps({ getDb: async () => db as never });
+
+  const result = await updateContext({
+    target: 'proc-cid-3',
+    action: 'promote',
+    author: 'tester',
+  });
+
+  assert.equal(result.success, true);
+  assert.equal(proc.trust, 'individual');
+  assert.equal(proc.success_count, 0);
+});
+
+test('queryContextGuidance returns citations with cids and guidance markers', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:g1',
+        cid: 'guid-cid-1',
+        kind: 'procedure',
+        tier: 'L1',
+        trust: 'consensus',
+        content: 'Procedure: always verify shared context health before long agent sessions start work.',
+        summary: 'Verify store health before long agent sessions',
+        when_to_use: 'Start of multi-step agent work',
+        steps: '1. Call context_init\n2. Check health strip',
+        scope: ['scl'],
+        source: 'manual',
+      }),
+      makeNode({
+        id: 'context_node:g2',
+        cid: 'guid-cid-2',
+        kind: 'decision',
+        tier: 'L1',
+        trust: 'consensus',
+        content: 'Decision: use durable retrieval mode for agent handoffs across terminals and sessions.',
+        summary: 'Use durable retrieval mode for agent handoffs',
+        scope: ['scl'],
+        source: 'manual',
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({
+    getDb: async () => db as never,
+    generateEmbedding: async () => {
+      throw new Error('force lexical');
+    },
+  });
+
+  const result = await queryContextGuidance({
+    query: 'agent handoff health procedure',
+    limit: 5,
+  });
+
+  assert.ok(result.citations.length > 0);
+  assert.ok(result.citations.every(c => c.cid && c.cid.length > 0));
+  assert.match(result.guidance, /Guidance for:/);
+  assert.match(result.guidance, /\[cid:/);
+  assert.equal(result.matches.length, result.citations.length);
+});
+
+test('getStoreHealth returns summary_line and bounded score', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:h1',
+        cid: 'h1',
+        kind: 'procedure',
+        tier: 'L1',
+        trust: 'consensus',
+        scope: ['auth'],
+        source: 'manual',
+      }),
+      makeNode({
+        id: 'context_node:h2',
+        cid: 'h2',
+        kind: 'insight',
+        tier: 'L3',
+        trust: 'tentative',
+        scope: [],
+        source: 'agent_session',
+      }),
+      makeNode({
+        id: 'context_node:h3',
+        cid: 'h3',
+        kind: 'decision',
+        tier: 'L1',
+        trust: 'stale',
+        scope: ['auth'],
+        source: 'manual',
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({ getDb: async () => db as never });
+
+  const health = await getStoreHealth({ namespace: 'default' });
+
+  assert.equal(health.namespace, 'default');
+  assert.equal(health.total_active, 2);
+  assert.equal(health.stale_count, 1);
+  assert.equal(health.procedure_count, 1);
+  assert.equal(health.unscoped_active, 1);
+  assert.ok(health.health_score >= 0 && health.health_score <= 100);
+  assert.match(health.summary_line, /health \d+\/100/);
+  assert.match(health.summary_line, /2 active/);
+  assert.match(health.summary_line, /1 procedures|1 procedure/);
+});
+
+test('initSession and getStatus include health strip', async () => {
+  const db = new FakeDb({
+    contextNodes: [
+      makeNode({
+        id: 'context_node:s1',
+        cid: 's1',
+        kind: 'decision',
+        tier: 'L1',
+        trust: 'consensus',
+        scope: ['auth'],
+        source: 'manual',
+        occurred_at: new Date().toISOString(),
+      }),
+    ],
+  });
+
+  __setEngineTestDeps({ getDb: async () => db as never });
+
+  const status = await getStatus({ namespace: 'default' });
+  assert.ok(status.health);
+  assert.match(status.health.summary_line, /health \d+\/100/);
+
+  const session = await initSession({ namespace: 'default', agent: 'tester' });
+  assert.ok(session.health);
+  assert.match(session.health.summary_line, /health \d+\/100/);
+});
+
+test('supersede strict_preserve blocks when new content drops old claims', async () => {
+  const oldNode = makeNode({
+    id: 'context_node:old',
+    cid: 'old-claim-cid',
+    kind: 'decision',
+    tier: 'L1',
+    trust: 'consensus',
+    content: 'We must always validate OAuth redirect URIs against an allowlist before issuing tokens to clients.',
+    summary: 'Always validate OAuth redirect URIs against an allowlist before issuing tokens.',
+  });
+  const newNode = makeNode({
+    id: 'context_node:new',
+    cid: 'new-claim-cid',
+    kind: 'decision',
+    tier: 'L1',
+    trust: 'individual',
+    content: 'Use the new auth gateway for all login flows going forward across services.',
+    summary: 'Use the new auth gateway for all login flows.',
+  });
+  const db = new FakeDb({ contextNodes: [oldNode, newNode] });
+  __setEngineTestDeps({ getDb: async () => db as never });
+
+  const result = await updateContext({
+    target: 'old-claim-cid',
+    action: 'supersede',
+    superseded_by: 'new-claim-cid',
+    author: 'tester',
+    strict_preserve: true,
+  });
+
+  assert.equal(result.success, false);
+  assert.match(result.message, /strict_preserve|uncovered claim/i);
+  assert.equal(oldNode.trust, 'consensus');
+});
+
+test('supersede with covering content succeeds', async () => {
+  const oldNode = makeNode({
+    id: 'context_node:old2',
+    cid: 'old-cover-cid',
+    kind: 'decision',
+    tier: 'L1',
+    trust: 'consensus',
+    content: 'We must always validate OAuth redirect URIs against an allowlist before issuing tokens to clients.',
+    summary: 'Always validate OAuth redirect URIs against an allowlist before issuing tokens.',
+  });
+  const newNode = makeNode({
+    id: 'context_node:new2',
+    cid: 'new-cover-cid',
+    kind: 'decision',
+    tier: 'L1',
+    trust: 'individual',
+    content: 'We must always validate OAuth redirect URIs against an allowlist before issuing tokens to clients. Also log denials.',
+    summary: 'Always validate OAuth redirect URIs against an allowlist before issuing tokens; log denials.',
+  });
+  const db = new FakeDb({ contextNodes: [oldNode, newNode] });
+  __setEngineTestDeps({ getDb: async () => db as never });
+
+  const result = await updateContext({
+    target: 'old-cover-cid',
+    action: 'supersede',
+    superseded_by: 'new-cover-cid',
+    author: 'tester',
+    strict_preserve: true,
+  });
+
+  assert.equal(result.success, true);
+  assert.equal(oldNode.trust, 'stale');
 });

@@ -68,3 +68,40 @@ Use real workflows to gather evidence about:
 - whether retrieval still feels trustworthy after normal usage
 
 This is the product test. The dashboard is not the product test.
+
+## 6. Guidance, procedures, and health (v0.3)
+
+See also [upgrades-guidance-procedure-health.md](./upgrades-guidance-procedure-health.md).
+
+### Start with health
+
+`context_init` and `context_status` lead with a one-line store health strip, e.g.:
+
+```text
+health 82/100 · 120 active · 3 conflicts · 5 unscoped · 4 procedures
+```
+
+Treat rising conflicts / unscoped / stale-prone counts as cleanup signals before trusting retrieval.
+
+### Query in guidance mode for handoffs
+
+When the next session needs a brief, not a dump:
+
+```text
+context_query query="auth retry handling" serve_mode=guidance limit=5
+```
+
+Guidance is extractive (no LLM): bullets end with `[cid:…]`, plus a citations list. Use `raw` when you need full bodies.
+
+### Record reusable procedures
+
+For multi-step playbooks that should survive across agents:
+
+- `kind: procedure` (tier L1)
+- optional `when_to_use`, `steps`, `failure_modes`, `evidence_cids`
+- promote to consensus/authoritative only with `outcome: success` or `outcome: human`
+- `outcome: failure` records `fail_count` without raising trust
+
+### Supersede without silent loss
+
+Prefer carrying claims forward. `strict_preserve` on `context_update` supersede blocks replacements that drop old claim sentences. Mark intentional drops with `dropped:` / `no longer true:` / `supersedes claim:`.

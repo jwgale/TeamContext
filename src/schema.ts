@@ -27,7 +27,7 @@ DEFINE FIELD IF NOT EXISTS tier ON context_node TYPE string
 DEFINE FIELD IF NOT EXISTS trust ON context_node TYPE string
   ASSERT $value IN ['authoritative', 'consensus', 'individual', 'tentative', 'stale'];
 DEFINE FIELD IF NOT EXISTS kind ON context_node TYPE string
-  ASSERT $value IN ['architecture', 'decision', 'convention', 'active_work', 'insight', 'gotcha'];
+  ASSERT $value IN ['architecture', 'decision', 'convention', 'active_work', 'insight', 'gotcha', 'procedure'];
 
 -- Provenance
 DEFINE FIELD IF NOT EXISTS author ON context_node TYPE string;
@@ -43,6 +43,14 @@ DEFINE FIELD IF NOT EXISTS expiry ON context_node TYPE option<datetime>;
 DEFINE FIELD IF NOT EXISTS access_level ON context_node TYPE string
   DEFAULT 'internal'
   ASSERT $value IN ['public', 'internal', 'confidential', 'restricted'];
+
+-- Procedure metadata (optional; used when kind = 'procedure')
+DEFINE FIELD IF NOT EXISTS when_to_use ON context_node TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS steps ON context_node TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS failure_modes ON context_node TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS evidence_cids ON context_node TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS success_count ON context_node TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS fail_count ON context_node TYPE int DEFAULT 0;
 
 -- Indexes for common queries
 DEFINE INDEX IF NOT EXISTS idx_tier ON context_node FIELDS tier;
@@ -128,7 +136,7 @@ export const SCHEMA_UPDATES = [
   `DEFINE FIELD OVERWRITE trust ON context_node TYPE string
     ASSERT $value IN ['authoritative', 'consensus', 'individual', 'tentative', 'stale']`,
   `DEFINE FIELD OVERWRITE kind ON context_node TYPE string
-    ASSERT $value IN ['architecture', 'decision', 'convention', 'active_work', 'insight', 'gotcha']`,
+    ASSERT $value IN ['architecture', 'decision', 'convention', 'active_work', 'insight', 'gotcha', 'procedure']`,
   `DEFINE FIELD OVERWRITE source ON context_node TYPE string
     ASSERT $value IN ['agent_session', 'git_commit', 'pr_description', 'pr_review', 'manual', 'artifact_file']`,
   `DEFINE FIELD OVERWRITE access_level ON context_node TYPE string
@@ -136,4 +144,11 @@ export const SCHEMA_UPDATES = [
     ASSERT $value IN ['public', 'internal', 'confidential', 'restricted']`,
   `DEFINE FIELD OVERWRITE namespace ON context_node TYPE string
     DEFAULT 'default'`,
+  // Procedure metadata migration (IF NOT EXISTS for existing DBs)
+  `DEFINE FIELD IF NOT EXISTS when_to_use ON context_node TYPE option<string>`,
+  `DEFINE FIELD IF NOT EXISTS steps ON context_node TYPE option<string>`,
+  `DEFINE FIELD IF NOT EXISTS failure_modes ON context_node TYPE option<string>`,
+  `DEFINE FIELD IF NOT EXISTS evidence_cids ON context_node TYPE array<string> DEFAULT []`,
+  `DEFINE FIELD IF NOT EXISTS success_count ON context_node TYPE int DEFAULT 0`,
+  `DEFINE FIELD IF NOT EXISTS fail_count ON context_node TYPE int DEFAULT 0`,
 ];
