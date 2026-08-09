@@ -8,10 +8,11 @@ import { incrementCounter, logWarn } from './telemetry.js';
 // Types matching SPEC-v1.md
 export type Tier = 'L0' | 'L1' | 'L2' | 'L3';
 export type Trust = 'authoritative' | 'consensus' | 'individual' | 'tentative' | 'stale';
-export type Kind = 'architecture' | 'decision' | 'convention' | 'active_work' | 'insight' | 'gotcha';
+export type Kind = 'architecture' | 'decision' | 'convention' | 'active_work' | 'insight' | 'gotcha' | 'procedure';
 export type AccessLevel = 'public' | 'internal' | 'confidential' | 'restricted';
 export type Source = 'agent_session' | 'git_commit' | 'pr_description' | 'pr_review' | 'manual' | 'artifact_file';
 export type UpdateAction = 'promote' | 'demote' | 'stale' | 'supersede' | 'expire';
+export type PromoteOutcome = 'success' | 'failure' | 'human';
 
 // Conflict detection thresholds.
 // Raised from 0.80 after soak testing: session summaries from the same project
@@ -49,6 +50,15 @@ export interface ContextNodeInput {
   author: string;
   source?: Source;
   access?: AccessLevel;
+  /** When true, skip anti-condense coverage checks on supersedes. */
+  allow_lossy?: boolean;
+  // Procedure metadata (used when kind === 'procedure'; ignored otherwise)
+  when_to_use?: string | null;
+  steps?: string | null;
+  failure_modes?: string | null;
+  evidence_cids?: string[];
+  success_count?: number;
+  fail_count?: number;
 }
 
 export interface ContextNode {
@@ -68,6 +78,41 @@ export interface ContextNode {
   namespace: string;
   expiry: string | null;
   access_level: AccessLevel;
+  // Procedure metadata (optional; present for kind === 'procedure')
+  when_to_use?: string | null;
+  steps?: string | null;
+  failure_modes?: string | null;
+  evidence_cids?: string[];
+  success_count?: number;
+  fail_count?: number;
+}
+
+export interface GuidanceCitation {
+  cid: string;
+  summary: string;
+  kind: Kind;
+  tier: Tier;
+  trust: Trust;
+  score: number;
+}
+
+export interface GuidanceResult {
+  guidance: string;
+  citations: GuidanceCitation[];
+  matches: QueryMatch[];
+}
+
+export interface StoreHealth {
+  namespace: string;
+  total_active: number;
+  stale_count: number;
+  conflict_pairs: number;
+  unscoped_active: number;
+  procedure_count: number;
+  review_only_active: number;
+  stale_prone_active: number;
+  health_score: number;
+  summary_line: string;
 }
 
 export interface ConflictPair {
@@ -410,7 +455,8 @@ function inferTier(kind: Kind): Tier {
   switch (kind) {
     case 'architecture': return 'L0';
     case 'decision':
-    case 'convention': return 'L1';
+    case 'convention':
+    case 'procedure': return 'L1';
     case 'active_work': return 'L2';
     case 'insight':
     case 'gotcha': return 'L3';
@@ -488,7 +534,7 @@ function scoreSummaryCandidate(candidate: string): number {
   else if (candidate.length >= 24 && candidate.length <= 180) score += 2;
   else score -= 2;
 
-  if (/^(decision|architecture|convention|observation|active work|insight|gotcha):/.test(lower)) {
+  if (/^(decision|architecture|convention|observation|active work|insight|gotcha|procedure):/.test(lower)) {
     score += 5;
   }
 
@@ -636,9 +682,9 @@ export function classifyCurationPolicy(node: ContextNode): {
   policy: 'durable' | 'promotable' | 'review_only' | 'stale_prone';
   rationale: string;
 } {
-  const durableKinds = new Set<Kind>(['architecture', 'decision', 'convention']);
+  const durableKinds = new Set<Kind>(['architecture', 'decision', 'convention', 'procedure']);
   const durableSources = new Set<Source>(['artifact_file', 'manual', 'pr_description', 'pr_review']);
-  const promotableKinds = new Set<Kind>(['architecture', 'decision', 'convention', 'gotcha', 'insight']);
+  const promotableKinds = new Set<Kind>(['architecture', 'decision', 'convention', 'gotcha', 'insight', 'procedure']);
 
   if ((node.source === 'git_commit') || (node.source === 'agent_session' && node.kind === 'active_work')) {
     return {
@@ -764,6 +810,85 @@ function isSupportTelemetryFocusedQuery(opts: {
   return /\b(observation|observations|pilot|weekly report|weekly-report|helped|hurt|false positive|missing context|cleanup|promotion)\b/.test(query);
 }
 
+// --- Anti-condense helpers (supersede claim coverage) ---
+
+const DROP_CLAIM_MARKER = /dropped:|no longer true:|supersedes claim:/i;
+
+function extractClaims(text: string): string[] {
+  const raw = (text || '')
+    .split(/[.\n]+/)
+    .map(part => normalizeWhitespace(part.replace(/^[-*#>\d.)\s]+/, '')))
+    .filter(part => part.length >= 24)
+    .filter(part => !isIgnoredSummaryLine(part))
+    .filter(part => !/^#{1,6}\s/.test(part));
+  return Array.from(new Set(raw)).slice(0, 40);
+}
+
+function significantTokens(text: string): string[] {
+  return (text || '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/i)
+    .filter(token => token.length > 3);
+}
+
+function claimCoveredByNew(claim: string, newText: string): boolean {
+  const newLower = (newText || '').toLowerCase();
+  const tokens = significantTokens(claim);
+  if (tokens.length === 0) return true;
+  const hits = tokens.filter(token => newLower.includes(token)).length;
+  if (hits / tokens.length >= 0.5) return true;
+
+  // Explicit drop markers: a drop-marker line that shares significant tokens covers the claim.
+  if (DROP_CLAIM_MARKER.test(newText || '')) {
+    const lines = (newText || '').split('\n');
+    for (const line of lines) {
+      if (!DROP_CLAIM_MARKER.test(line)) continue;
+      const lineTokens = significantTokens(line);
+      if (lineTokens.length === 0) continue;
+      const lineHits = tokens.filter(token => lineTokens.includes(token) || line.toLowerCase().includes(token)).length;
+      if (lineHits / tokens.length >= 0.3) return true;
+      // Whole claim snippet explicitly dropped
+      if (line.toLowerCase().includes(claim.slice(0, Math.min(40, claim.length)).toLowerCase())) return true;
+    }
+  }
+  return false;
+}
+
+function findUncoveredClaims(oldNode: ContextNode, newContent: string, newSummary: string): string[] {
+  const oldText = `${oldNode.summary || ''}\n${oldNode.content || ''}`;
+  const newText = `${newSummary || ''}\n${newContent || ''}`;
+  const claims = extractClaims(oldText);
+  return claims.filter(claim => !claimCoveredByNew(claim, newText));
+}
+
+function procedureMetaFromInput(input: ContextNodeInput): {
+  when_to_use: string | null;
+  steps: string | null;
+  failure_modes: string | null;
+  evidence_cids: string[];
+  success_count: number;
+  fail_count: number;
+} {
+  if (input.kind !== 'procedure') {
+    return {
+      when_to_use: null,
+      steps: null,
+      failure_modes: null,
+      evidence_cids: [],
+      success_count: 0,
+      fail_count: 0,
+    };
+  }
+  return {
+    when_to_use: input.when_to_use ?? null,
+    steps: input.steps ?? null,
+    failure_modes: input.failure_modes ?? null,
+    evidence_cids: Array.isArray(input.evidence_cids) ? input.evidence_cids : [],
+    success_count: typeof input.success_count === 'number' ? input.success_count : 0,
+    fail_count: typeof input.fail_count === 'number' ? input.fail_count : 0,
+  };
+}
+
 export async function recordContext(input: ContextNodeInput): Promise<{ cid: string; conflicts: ConflictPair[]; warnings: string[] }> {
   const now = new Date().toISOString();
   const warnings: string[] = [];
@@ -789,6 +914,7 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
   const namespace = normalizeNamespace(input.namespace);
   const normalizedScope = normalizeScope(input.scope || []);
   const accessLevel = await resolveNamespaceAccessPolicy(namespace, input.access);
+  const procedureMeta = procedureMetaFromInput(input);
 
   // --- L0 scope uniqueness enforcement ---
   // Stateright model checker proved that without this guard, two agents can
@@ -837,7 +963,13 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
       ingested_at = $ingested_at,
       scope = $scope,
       namespace = $namespace,
-      access_level = $access_level`,
+      access_level = $access_level,
+      when_to_use = $when_to_use,
+      steps = $steps,
+      failure_modes = $failure_modes,
+      evidence_cids = $evidence_cids,
+      success_count = $success_count,
+      fail_count = $fail_count`,
     {
       cid,
       content: input.content,
@@ -853,6 +985,12 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
       scope: normalizedScope,
       namespace,
       access_level: accessLevel,
+      when_to_use: procedureMeta.when_to_use,
+      steps: procedureMeta.steps,
+      failure_modes: procedureMeta.failure_modes,
+      evidence_cids: procedureMeta.evidence_cids,
+      success_count: procedureMeta.success_count,
+      fail_count: procedureMeta.fail_count,
     }
   );
   incrementCounter('records_created');
@@ -891,14 +1029,30 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
       { cid: input.supersedes }
     );
     if (targets && targets.length > 0) {
+      const oldNode = targets[0] as ContextNode;
+      // Anti-condense: warn when new content drops old claims (default allow)
+      if (!input.allow_lossy) {
+        const uncovered = findUncoveredClaims(oldNode, input.content, summary);
+        if (uncovered.length > 0) {
+          const snippets = uncovered.slice(0, 5).map(c => `"${c.slice(0, 80)}"`).join('; ');
+          warnings.push(
+            `Anti-condense: new content may drop ${uncovered.length} claim(s) from superseded ${input.supersedes}: ${snippets}`
+          );
+          if (oldNode.kind === 'procedure' && input.kind === 'procedure') {
+            warnings.push(
+              'Procedure supersede: carry forward steps/failure_modes (or mark dropped: / no longer true: / supersedes claim:).'
+            );
+          }
+        }
+      }
       await db.query(
         `RELATE $from->supersedes->$to`,
-        { from: nodeId, to: (targets[0] as any).id }
+        { from: nodeId, to: (oldNode as any).id }
       );
       // Mark superseded node as stale
       await db.query(
-        `UPDATE $target SET trust = 'stale'`,
-        { target: (targets[0] as any).id }
+        `UPDATE $id SET trust = 'stale'`,
+        { id: (oldNode as any).id }
       );
     }
   }
@@ -1029,6 +1183,8 @@ export async function queryContextDetailed(opts: {
   sources?: Source[];
   exclude_sources?: Source[];
   retrieval_mode?: 'balanced' | 'durable' | 'full';
+  /** raw (default) or guidance — ranking is identical; guidance synthesis is separate. */
+  serve_mode?: 'raw' | 'guidance';
 }): Promise<QueryMatch[]> {
   const db = await getDbImpl();
   const startTime = Date.now();
@@ -1200,9 +1356,140 @@ export async function queryContext(opts: {
   sources?: Source[];
   exclude_sources?: Source[];
   retrieval_mode?: 'balanced' | 'durable' | 'full';
+  serve_mode?: 'raw' | 'guidance';
 }): Promise<ContextNode[]> {
   const results = await queryContextDetailed(opts);
   return results.map(result => result.node);
+}
+
+const GUIDANCE_KIND_PRIORITY: Record<string, number> = {
+  procedure: 6,
+  decision: 5,
+  architecture: 4,
+  gotcha: 3,
+  convention: 2,
+  insight: 1,
+  active_work: 0,
+};
+
+const TRUST_RANK: Record<string, number> = {
+  authoritative: 4,
+  consensus: 3,
+  individual: 2,
+  tentative: 1,
+  stale: 0,
+};
+
+function trimGuidanceText(text: string, maxLen = 160): string {
+  const cleaned = normalizeWhitespace(text || '');
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen - 3).trimEnd()}...`;
+}
+
+function buildGuidanceText(query: string, matches: QueryMatch[]): string {
+  if (matches.length === 0) {
+    return `Guidance for: ${query}\n\nNo matching context found.`;
+  }
+
+  const lines: string[] = [`Guidance for: ${query}`];
+  const procedures = matches.filter(m => m.node.kind === 'procedure');
+  if (procedures.length > 0) {
+    lines.push('');
+    lines.push('Do this:');
+    for (const match of procedures.slice(0, 3)) {
+      const n = match.node;
+      const body = n.when_to_use || n.steps || n.summary || n.content;
+      lines.push(`- ${trimGuidanceText(body, 140)} [cid:${n.cid}]`);
+    }
+  }
+
+  // Prefer higher trust/tier/procedure/decision/architecture/gotcha
+  const ranked = [...matches].sort((a, b) => {
+    const kindDelta = (GUIDANCE_KIND_PRIORITY[b.node.kind] || 0) - (GUIDANCE_KIND_PRIORITY[a.node.kind] || 0);
+    if (kindDelta !== 0) return kindDelta;
+    const trustDelta = (TRUST_RANK[b.node.trust] || 0) - (TRUST_RANK[a.node.trust] || 0);
+    if (trustDelta !== 0) return trustDelta;
+    return b.score - a.score;
+  });
+
+  const bulletBudget = Math.min(8, Math.max(3, ranked.length));
+  const usedCids = new Set(procedures.slice(0, 3).map(m => m.node.cid));
+  lines.push('');
+  lines.push('Key context:');
+  for (const match of ranked) {
+    if (usedCids.has(match.node.cid)) continue;
+    if (lines.filter(l => l.startsWith('- ')).length >= bulletBudget) break;
+    lines.push(`- ${trimGuidanceText(match.node.summary || match.node.content, 140)} [cid:${match.node.cid}]`);
+    usedCids.add(match.node.cid);
+  }
+
+  // Surface uncertainty when top matches share scope but diverge in content
+  for (let i = 0; i < Math.min(matches.length, 5); i++) {
+    for (let j = i + 1; j < Math.min(matches.length, 5); j++) {
+      const a = matches[i].node;
+      const b = matches[j].node;
+      const scopeA = new Set(a.scope || []);
+      const scopeOverlap = (b.scope || []).some(s => scopeA.has(s));
+      if (!scopeOverlap && (a.scope || []).length > 0) continue;
+      const tokensA = new Set(significantTokens(a.content || a.summary || ''));
+      const tokensB = significantTokens(b.content || b.summary || '');
+      if (tokensA.size === 0 || tokensB.length === 0) continue;
+      const overlap = tokensB.filter(t => tokensA.has(t)).length / Math.max(tokensB.length, 1);
+      // Similar scope/topic but low content overlap → potential conflict
+      if (overlap < 0.35 && (a.summary || '') !== (b.summary || '')) {
+        lines.push(
+          `- Uncertainty: conflicting guidance between [cid:${a.cid}] and [cid:${b.cid}] — verify before acting.`
+        );
+        break;
+      }
+    }
+    if (lines.some(l => l.includes('Uncertainty:'))) break;
+  }
+
+  // Ensure 3–8 bullets when possible
+  const bullets = lines.filter(l => l.startsWith('- '));
+  if (bullets.length > 8) {
+    // Rebuild keeping header sections + first 8 bullets
+    const rebuilt: string[] = [];
+    let bulletCount = 0;
+    for (const line of lines) {
+      if (line.startsWith('- ')) {
+        if (bulletCount >= 8) continue;
+        bulletCount++;
+      }
+      rebuilt.push(line);
+    }
+    return rebuilt.join('\n');
+  }
+
+  return lines.join('\n');
+}
+
+export async function queryContextGuidance(opts: {
+  query: string;
+  tiers?: Tier[];
+  trust_min?: Trust;
+  namespace?: string;
+  access_max?: AccessLevel;
+  scope?: string[];
+  since?: string;
+  limit?: number;
+  sources?: Source[];
+  exclude_sources?: Source[];
+  retrieval_mode?: 'balanced' | 'durable' | 'full';
+}): Promise<GuidanceResult> {
+  const limit = opts.limit ?? 5;
+  const matches = await queryContextDetailed({ ...opts, limit, serve_mode: 'guidance' });
+  const guidance = buildGuidanceText(opts.query, matches);
+  const citations: GuidanceCitation[] = matches.map(m => ({
+    cid: m.node.cid,
+    summary: m.node.summary || '',
+    kind: m.node.kind,
+    tier: m.node.tier,
+    trust: m.node.trust,
+    score: m.score,
+  }));
+  return { guidance, citations, matches };
 }
 
 export async function updateContext(opts: {
@@ -1212,6 +1499,14 @@ export async function updateContext(opts: {
   reason?: string;
   superseded_by?: string;
   author: string;
+  /** Outcome gate for procedure promote: success | failure | human */
+  outcome?: PromoteOutcome;
+  /** Free-text evidence (PR URL, CI id, reason) — audited in message */
+  evidence?: string;
+  /** When true, supersede fails if new content drops old claims */
+  strict_preserve?: boolean;
+  /** When true, skip anti-condense checks on supersede */
+  allow_lossy?: boolean;
 }): Promise<{ success: boolean; message: string }> {
   const db = await getDbImpl();
   incrementCounter('context_updates');
@@ -1228,6 +1523,7 @@ export async function updateContext(opts: {
 
   const node = targets[0] as any;
   const now = new Date().toISOString();
+  const evidenceNote = opts.evidence ? ` (evidence: ${opts.evidence})` : '';
 
   // Guard: cannot modify stale nodes (stale marking is idempotent, promote is explicitly guarded below)
   if (node.trust === 'stale' && opts.action !== 'promote' && opts.action !== 'stale') {
@@ -1243,9 +1539,52 @@ export async function updateContext(opts: {
       if (newTrust === node.trust) {
         return { success: false, message: `${opts.target} is already at ${node.trust} trust level` };
       }
-      await db.query(`UPDATE $id SET trust = $trust`, { id: node.id, trust: newTrust });
+
+      const promotingToHighTrust = newTrust === 'consensus' || newTrust === 'authoritative';
+      const isProcedure = node.kind === 'procedure';
+
+      // Outcome failure: always record fail_count for procedures; never raise trust
+      if (isProcedure && opts.outcome === 'failure') {
+        const failCount = (typeof node.fail_count === 'number' ? node.fail_count : 0) + 1;
+        await db.query(`UPDATE $id SET fail_count = $fail_count`, { id: node.id, fail_count: failCount });
+        await auditLog(db, 'update_promote_failure', opts.author, [opts.target]);
+        return {
+          success: false,
+          message: `Procedure outcome=failure recorded (fail_count=${failCount}); trust not raised for ${opts.target}${evidenceNote}`,
+        };
+      }
+
+      // Outcome gate: procedure promote to consensus/authoritative requires success or human
+      if (isProcedure && promotingToHighTrust) {
+        if (opts.outcome !== 'success' && opts.outcome !== 'human') {
+          return {
+            success: false,
+            message: `Outcome gate: procedure ${opts.target} cannot promote to ${newTrust} without outcome=success or outcome=human`,
+          };
+        }
+      }
+
+      const updates: Record<string, unknown> = { id: node.id, trust: newTrust };
+      let successMsg = `Promoted ${opts.target} from ${node.trust} to ${newTrust}`;
+      if (isProcedure && opts.outcome === 'success') {
+        const successCount = (typeof node.success_count === 'number' ? node.success_count : 0) + 1;
+        updates.success_count = successCount;
+        await db.query(
+          `UPDATE $id SET trust = $trust, success_count = $success_count`,
+          updates
+        );
+        successMsg += ` (success_count=${successCount})`;
+      } else {
+        await db.query(`UPDATE $id SET trust = $trust`, { id: node.id, trust: newTrust });
+      }
+      if (opts.outcome && !isProcedure) {
+        successMsg += ` [outcome=${opts.outcome} noted]`;
+      } else if (opts.outcome === 'human' && isProcedure) {
+        successMsg += ' (human-approved)';
+      }
+      successMsg += evidenceNote;
       await auditLog(db, 'update_promote', opts.author, [opts.target]);
-      return { success: true, message: `Promoted ${opts.target} from ${node.trust} to ${newTrust}` };
+      return { success: true, message: successMsg };
     }
 
     case 'demote': {
@@ -1273,13 +1612,31 @@ export async function updateContext(opts: {
       if (!opts.superseded_by) {
         return { success: false, message: 'superseded_by CID is required for supersede action' };
       }
-      await db.query(`UPDATE $id SET trust = 'stale'`, { id: node.id });
-      markViewAction(opts.target, opts.author, 'supersede'); // voting signal
-      // Create supersedes edge from new node to old
+      // Create supersedes edge from new node to old; anti-condense checks first
       const [newNodes] = await db.query<[ContextNode[]]>(
         `SELECT * FROM context_node WHERE cid = $cid`,
         { cid: opts.superseded_by }
       );
+      let antiCondenseNote = '';
+      if (newNodes && newNodes.length > 0 && !opts.allow_lossy) {
+        const newNode = newNodes[0] as ContextNode;
+        const uncovered = findUncoveredClaims(node as ContextNode, newNode.content, newNode.summary);
+        if (uncovered.length > 0) {
+          const snippets = uncovered.slice(0, 5).map(c => `"${c.slice(0, 80)}"`).join('; ');
+          if (opts.strict_preserve) {
+            return {
+              success: false,
+              message: `Anti-condense (strict_preserve): supersede blocked — ${uncovered.length} uncovered claim(s) from ${opts.target}: ${snippets}`,
+            };
+          }
+          antiCondenseNote = ` [anti-condense warning: ${uncovered.length} claim(s) may be dropped: ${snippets}]`;
+          if ((node as ContextNode).kind === 'procedure' && newNode.kind === 'procedure') {
+            antiCondenseNote += ' Procedure supersede: carry steps/failure_modes or mark dropped claims.';
+          }
+        }
+      }
+      await db.query(`UPDATE $id SET trust = 'stale'`, { id: node.id });
+      markViewAction(opts.target, opts.author, 'supersede'); // voting signal
       if (newNodes && newNodes.length > 0) {
         await db.query(
           `RELATE $from->supersedes->$to`,
@@ -1287,7 +1644,7 @@ export async function updateContext(opts: {
         );
       }
       await auditLog(db, 'update_supersede', opts.author, [opts.target, opts.superseded_by]);
-      return { success: true, message: `${opts.target} superseded by ${opts.superseded_by}` };
+      return { success: true, message: `${opts.target} superseded by ${opts.superseded_by}${antiCondenseNote}` };
     }
 
     case 'expire': {
@@ -1549,11 +1906,89 @@ export async function resolveConflict(opts: {
   };
 }
 
+/**
+ * Store health strip for agents.
+ *
+ * Health score heuristic (0–100 integer):
+ * - Start at 100
+ * - Subtract for stale ratio (up to 30), conflict density (5 each, cap 25),
+ *   unscoped active ratio (up to 20), stale_prone active ratio (up to 20)
+ * - Floor at 0
+ */
+export async function getStoreHealth(opts?: {
+  namespace?: string;
+  access_max?: AccessLevel;
+  scope?: string[];
+}): Promise<StoreHealth> {
+  const db = await getDbImpl();
+  const namespace = normalizeNamespace(opts?.namespace);
+  const allowed = new Set(allowedAccessLevels(opts?.access_max));
+
+  // Prefer SELECT * then filter in JS so FakeDb / simple stores keep working
+  const [rows] = await db.query<[ContextNode[]]>(
+    `SELECT * FROM context_node WHERE namespace = $namespace`,
+    { namespace }
+  );
+
+  let nodes = (rows || []).filter(n => allowed.has(n.access_level || 'internal'));
+  if (opts?.scope && opts.scope.length > 0) {
+    const expanded = new Set(expandScopeForQuery(opts.scope));
+    nodes = nodes.filter(n => (n.scope || []).some(tag => expanded.has(tag)));
+  }
+
+  const active = nodes.filter(n => n.trust !== 'stale');
+  const stale = nodes.filter(n => n.trust === 'stale');
+  const unscoped = active.filter(n => !n.scope || n.scope.length === 0);
+  const procedures = active.filter(n => n.kind === 'procedure');
+  let reviewOnly = 0;
+  let staleProne = 0;
+  for (const node of active) {
+    const policy = classifyCurationPolicy(node).policy;
+    if (policy === 'review_only') reviewOnly++;
+    if (policy === 'stale_prone') staleProne++;
+  }
+
+  const { conflicts } = await getConflicts({
+    namespace,
+    scope: opts?.scope,
+    include_resolved: false,
+  });
+  const conflictPairs = conflicts.length;
+
+  const totalAll = active.length + stale.length;
+  let score = 100;
+  if (totalAll > 0) {
+    score -= Math.round((stale.length / totalAll) * 30);
+  }
+  if (active.length > 0) {
+    score -= Math.round((unscoped.length / active.length) * 20);
+    score -= Math.round((staleProne / active.length) * 20);
+  }
+  score -= Math.min(25, conflictPairs * 5);
+  score = Math.max(0, Math.min(100, Math.round(score)));
+
+  const summary_line =
+    `health ${score}/100 · ${active.length} active · ${conflictPairs} conflicts · ${unscoped.length} unscoped · ${procedures.length} procedures`;
+
+  return {
+    namespace,
+    total_active: active.length,
+    stale_count: stale.length,
+    conflict_pairs: conflictPairs,
+    unscoped_active: unscoped.length,
+    procedure_count: procedures.length,
+    review_only_active: reviewOnly,
+    stale_prone_active: staleProne,
+    health_score: score,
+    summary_line,
+  };
+}
+
 export async function getStatus(opts?: {
   namespace?: string;
   access_max?: AccessLevel;
   scope?: string[];
-}): Promise<{ active_work: ContextNode[]; recent_decisions: ContextNode[] }> {
+}): Promise<{ active_work: ContextNode[]; recent_decisions: ContextNode[]; health: StoreHealth }> {
   const db = await getDbImpl();
 
   let scopeFilter = '';
@@ -1581,9 +2016,16 @@ export async function getStatus(opts?: {
     { ...params, since: oneDayAgo }
   );
 
+  const health = await getStoreHealth({
+    namespace: opts?.namespace,
+    access_max: opts?.access_max,
+    scope: opts?.scope,
+  });
+
   return {
     active_work: activeWork || [],
     recent_decisions: recentDecisions || [],
+    health,
   };
 }
 
@@ -1599,6 +2041,7 @@ export async function initSession(opts?: {
   recent_decisions: ContextNode[];
   active_work: ContextNode[];
   conflicts: ConflictPair[];
+  health: StoreHealth;
 }> {
   const db = await getDbImpl();
 
@@ -1665,11 +2108,18 @@ export async function initSession(opts?: {
     }
   );
 
+  const health = await getStoreHealth({
+    namespace: opts?.namespace,
+    access_max: opts?.access_max,
+    scope: opts?.scope,
+  });
+
   return {
     architecture: architecture || [],
     recent_decisions: recentDecisions || [],
     active_work: activeWork || [],
     conflicts,
+    health,
   };
 }
 

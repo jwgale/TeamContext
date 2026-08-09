@@ -13,6 +13,7 @@ import {
   recordContext,
   queryContext,
   queryContextDetailed,
+  queryContextGuidance,
   getStatus,
   initSession,
   updateContext,
@@ -39,6 +40,7 @@ import {
   type Source,
   type AccessLevel,
   type UpdateAction,
+  type PromoteOutcome,
 } from './engine.js';
 import { getMetricsSnapshot, incrementCounter, logError, logInfo } from './telemetry.js';
 
@@ -104,7 +106,7 @@ async function runDoctor(): Promise<{
 
   return {
     ok: checks.db.ok && checks.ollama.ok,
-    version: '0.2.0',
+    version: '0.3.0',
     checks,
     metrics: getMetricsSnapshot(),
   };
@@ -982,16 +984,16 @@ function buildPilotWeeklyReport(
 function createMcpServer(): McpServer {
   const mcp = new McpServer({
     name: 'shared-context-layer',
-    version: '0.2.0',
+    version: '0.3.0',
   });
 
   // --- Tool: context_record ---
   mcp.tool(
     'context_record',
-    'Record a piece of shared context — a decision, convention, discovery, or active work item. Call this when you make architectural decisions, discover gotchas, establish conventions, or start/finish significant work. Scope tags are auto-normalized (e.g. "auth-service" and "authentication" both map to "auth").',
+    'Record a piece of shared context — a decision, convention, discovery, procedure, or active work item. Call this when you make architectural decisions, discover gotchas, establish conventions, capture reusable procedures, or start/finish significant work. Scope tags are auto-normalized (e.g. "auth-service" and "authentication" both map to "auth").',
     {
       content: z.string().describe('The knowledge to record'),
-      kind: z.enum(['architecture', 'decision', 'convention', 'active_work', 'insight', 'gotcha'])
+      kind: z.enum(['architecture', 'decision', 'convention', 'active_work', 'insight', 'gotcha', 'procedure'])
         .describe('What type of knowledge this is'),
       tier: z.enum(['L0', 'L1', 'L2', 'L3']).optional()
         .describe('Abstraction level (auto-detected from kind if not set)'),
@@ -1009,6 +1011,16 @@ function createMcpServer(): McpServer {
         .describe('How this context was captured'),
       access: z.enum(['public', 'internal', 'confidential', 'restricted']).optional()
         .describe('Access classification'),
+      allow_lossy: z.boolean().optional()
+        .describe('When superseding, skip anti-condense claim-coverage warnings'),
+      when_to_use: z.string().optional()
+        .describe('Procedure: when to apply this procedure'),
+      steps: z.string().optional()
+        .describe('Procedure: markdown/text steps'),
+      failure_modes: z.string().optional()
+        .describe('Procedure: known failure modes'),
+      evidence_cids: z.array(z.string()).optional()
+        .describe('Procedure: CIDs of supporting evidence nodes'),
     },
     async (params) => {
       try {
@@ -1023,6 +1035,11 @@ function createMcpServer(): McpServer {
           author: params.author,
           source: params.source as Source | undefined,
           access: params.access as AccessLevel | undefined,
+          allow_lossy: params.allow_lossy,
+          when_to_use: params.when_to_use,
+          steps: params.steps,
+          failure_modes: params.failure_modes,
+          evidence_cids: params.evidence_cids,
         });
 
         let response = `Context recorded. CID: ${result.cid}`;
@@ -1060,7 +1077,7 @@ function createMcpServer(): McpServer {
   // --- Tool: context_query ---
   mcp.tool(
     'context_query',
-    'Search shared team context using natural language. Returns relevant decisions, conventions, architecture, and insights ranked by semantic similarity. Scope tags are auto-expanded (e.g. querying "auth-service" also matches entries tagged "auth").',
+    'Search shared team context using natural language. Returns relevant decisions, conventions, architecture, procedures, and insights ranked by semantic similarity. Use serve_mode=guidance for a short task brief with mandatory citations (no full content dump). Scope tags are auto-expanded (e.g. querying "auth-service" also matches entries tagged "auth").',
     {
       query: z.string().describe('Natural language query'),
       tiers: z.array(z.enum(['L0', 'L1', 'L2', 'L3'])).optional()
@@ -1076,18 +1093,57 @@ function createMcpServer(): McpServer {
       since: z.string().optional()
         .describe('Only entries after this ISO datetime'),
       limit: z.number().optional()
-        .describe('Max results (default: 10)'),
+        .describe('Max results (default: 10 raw / 5 guidance)'),
       sources: z.array(z.enum(['agent_session', 'git_commit', 'pr_description', 'pr_review', 'manual', 'artifact_file'])).optional()
         .describe('Only include results from these source types'),
       exclude_sources: z.array(z.enum(['agent_session', 'git_commit', 'pr_description', 'pr_review', 'manual', 'artifact_file'])).optional()
         .describe('Exclude results from these source types'),
       retrieval_mode: z.enum(['balanced', 'durable', 'full']).optional()
         .describe('balanced keeps current behavior, durable hides low-value commit artifacts by default, full keeps every source class in play'),
+      serve_mode: z.enum(['raw', 'guidance']).optional()
+        .describe('raw (default) returns full content; guidance returns extractive task brief + citations only'),
       explain: z.boolean().optional()
         .describe('Include ranking metadata that explains why each result matched'),
     },
     async (params) => {
       try {
+        const serveMode = params.serve_mode || 'raw';
+
+        if (serveMode === 'guidance') {
+          const guided = await queryContextGuidance({
+            query: params.query,
+            tiers: params.tiers as Tier[] | undefined,
+            trust_min: params.trust_min as Trust | undefined,
+            namespace: params.namespace,
+            access_max: params.access_max as AccessLevel | undefined,
+            scope: params.scope,
+            since: params.since,
+            limit: params.limit,
+            sources: params.sources as Source[] | undefined,
+            exclude_sources: params.exclude_sources as Source[] | undefined,
+            retrieval_mode: params.retrieval_mode,
+          });
+
+          let text = `## Guidance\n${guided.guidance}\n\n## Citations\n`;
+          if (guided.citations.length === 0) {
+            text += 'None.\n';
+          } else {
+            guided.citations.forEach((c, i) => {
+              text += `${i + 1}. cid=${c.cid} | kind=${c.kind} | trust=${c.trust} | summary=${c.summary}\n`;
+              if (params.explain) {
+                const match = guided.matches[i];
+                if (match) {
+                  text += `   why: ${match.ranking_mode} rank | score ${match.score.toFixed(3)} | ${match.quality_reasons.join(', ') || 'no boosts'}\n`;
+                }
+              }
+            });
+          }
+
+          return {
+            content: [{ type: 'text' as const, text }],
+          };
+        }
+
         const detailed = await queryContextDetailed({
           query: params.query,
           tiers: params.tiers as Tier[] | undefined,
@@ -1100,6 +1156,7 @@ function createMcpServer(): McpServer {
           sources: params.sources as Source[] | undefined,
           exclude_sources: params.exclude_sources as Source[] | undefined,
           retrieval_mode: params.retrieval_mode,
+          serve_mode: 'raw',
         });
         const results = detailed.map(result => result.node);
 
@@ -1146,7 +1203,7 @@ ${r.content}${why}`;
   // --- Tool: context_update ---
   mcp.tool(
     'context_update',
-    'Modify existing context: promote or demote trust level, mark as stale, supersede with newer context, or expire. Use this to curate shared context quality over time.',
+    'Modify existing context: promote or demote trust level, mark as stale, supersede with newer context, or expire. Procedures need outcome=success or outcome=human to promote to consensus/authoritative. Use strict_preserve on supersede to block lossy replacements.',
     {
       target: z.string().describe('CID of the context node to update'),
       action: z.enum(['promote', 'demote', 'stale', 'supersede', 'expire'])
@@ -1159,6 +1216,14 @@ ${r.content}${why}`;
         .describe('CID of the node that replaces this one (required for supersede action)'),
       author: z.string()
         .describe('Who is making this update'),
+      outcome: z.enum(['success', 'failure', 'human']).optional()
+        .describe('Procedure outcome gate for promote: success/human required for consensus+; failure records fail_count without raising trust'),
+      evidence: z.string().optional()
+        .describe('Free-text evidence (PR URL, CI id, reason) audited with the update'),
+      strict_preserve: z.boolean().optional()
+        .describe('On supersede: fail if new content drops old claims'),
+      allow_lossy: z.boolean().optional()
+        .describe('On supersede: skip anti-condense claim coverage checks'),
     },
     async (params) => {
       try {
@@ -1169,6 +1234,10 @@ ${r.content}${why}`;
           reason: params.reason,
           superseded_by: params.superseded_by,
           author: params.author,
+          outcome: params.outcome as PromoteOutcome | undefined,
+          evidence: params.evidence,
+          strict_preserve: params.strict_preserve,
+          allow_lossy: params.allow_lossy,
         });
 
         return {
@@ -1326,7 +1395,7 @@ ${r.content}${why}`;
       try {
         const status = await getStatus({ namespace: params.namespace, access_max: params.access_max as AccessLevel | undefined, scope: params.scope });
 
-        let text = '## Active Work (L2)\n\n';
+        let text = `${status.health.summary_line}\n\n## Active Work (L2)\n\n`;
         if (status.active_work.length === 0) {
           text += 'No active work items.\n';
         } else {
@@ -1362,7 +1431,7 @@ ${r.content}${why}`;
   // --- Tool: context_init ---
   mcp.tool(
     'context_init',
-    'Initialize a new agent session with relevant shared context. Call this at the start of every session to load architecture, recent decisions, active work, and unresolved conflicts.',
+    'Initialize a new agent session with relevant shared context. Call this at the start of every session to load architecture, recent decisions, active work, store health, and unresolved conflicts.',
     {
       namespace: z.string().optional()
         .describe('Filter to a namespace boundary'),
@@ -1386,7 +1455,7 @@ ${r.content}${why}`;
           session_id: `mcp-${Date.now()}`,
         });
 
-        let text = '# Shared Context — Session Init\n\n';
+        let text = `# Shared Context — Session Init\n\n${session.health.summary_line}\n\n`;
 
         text += '## Architecture (L0)\n\n';
         if (session.architecture.length === 0) {
@@ -1470,7 +1539,7 @@ async function main() {
     // Health check endpoint
     if (req.url === '/health' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', version: '0.2.0' }));
+      res.end(JSON.stringify({ status: 'ok', version: '0.3.0' }));
       return;
     }
 
@@ -1518,13 +1587,28 @@ async function main() {
               warnings: result.warnings || [],
             }));
           } else if (req.url === '/api/query') {
-            const detailed = await queryContextDetailed({
-              ...payload,
-              namespace: typeof payload.namespace === 'string' ? payload.namespace : undefined,
-            });
-            const results = detailed.map(result => result.node);
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: true, results, explain: detailed }));
+            const serveMode = payload.serve_mode === 'guidance' ? 'guidance' : 'raw';
+            if (serveMode === 'guidance') {
+              const guided = await queryContextGuidance({
+                ...payload,
+                namespace: typeof payload.namespace === 'string' ? payload.namespace : undefined,
+              });
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                ok: true,
+                guidance: guided.guidance,
+                citations: guided.citations,
+                results: guided.matches.map(m => m.node),
+              }));
+            } else {
+              const detailed = await queryContextDetailed({
+                ...payload,
+                namespace: typeof payload.namespace === 'string' ? payload.namespace : undefined,
+              });
+              const results = detailed.map(result => result.node);
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: true, results, explain: detailed }));
+            }
           } else if (req.url === '/api/aliases') {
             // Add alias: { alias, canonical, source? }
             await addAlias(payload.alias, payload.canonical, payload.source || 'manual');
@@ -1990,7 +2074,7 @@ async function main() {
 
   httpServer.listen(PORT, HOST, () => {
     logInfo('server.started', {
-      version: '0.2.0',
+      version: '0.3.0',
       host: HOST,
       port: PORT,
       mcp_endpoint: `http://${HOST}:${PORT}/mcp`,
