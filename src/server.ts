@@ -1650,6 +1650,9 @@ async function main() {
             const cids = Array.isArray(payload.cids) ? payload.cids.filter((cid: unknown) => typeof cid === 'string') : [];
             const author = typeof payload.author === 'string' && payload.author.trim() ? payload.author : 'unknown';
             const reason = typeof payload.reason === 'string' ? payload.reason : 'bulk promote';
+            const new_trust = typeof payload.new_trust === 'string' ? payload.new_trust as Trust : undefined;
+            const outcome = typeof payload.outcome === 'string' ? payload.outcome as 'success' | 'failure' | 'human' : undefined;
+            const evidence = typeof payload.evidence === 'string' ? payload.evidence : undefined;
 
             if (cids.length === 0) {
               res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -1661,7 +1664,15 @@ async function main() {
             for (const cid of cids) {
               results.push({
                 cid,
-                ...(await updateContext({ target: cid, action: 'promote', reason, author })),
+                ...(await updateContext({
+                  target: cid,
+                  action: 'promote',
+                  reason,
+                  author,
+                  new_trust,
+                  outcome,
+                  evidence,
+                })),
               });
             }
 

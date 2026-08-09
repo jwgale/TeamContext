@@ -947,51 +947,34 @@ export async function recordContext(input: ContextNodeInput): Promise<{ cid: str
     embedding = [];
   }
 
-  // Create the node
+  // Create the node. Surreal option<string> rejects JS null — only set optional
+  // procedure string fields when present; always set counters/arrays with defaults.
+  const createRow: Record<string, unknown> = {
+    cid,
+    content: input.content,
+    summary,
+    embedding,
+    tier,
+    trust,
+    kind: input.kind,
+    author: input.author,
+    source: resolvedSource,
+    occurred_at: new DateTime(now),
+    ingested_at: new DateTime(now),
+    scope: normalizedScope,
+    namespace,
+    access_level: accessLevel,
+    evidence_cids: procedureMeta.evidence_cids,
+    success_count: procedureMeta.success_count,
+    fail_count: procedureMeta.fail_count,
+  };
+  if (procedureMeta.when_to_use != null) createRow.when_to_use = procedureMeta.when_to_use;
+  if (procedureMeta.steps != null) createRow.steps = procedureMeta.steps;
+  if (procedureMeta.failure_modes != null) createRow.failure_modes = procedureMeta.failure_modes;
+
   const [created] = await db.query<[ContextNode[]]>(
-    `CREATE context_node SET
-      cid = $cid,
-      content = $content,
-      summary = $summary,
-      embedding = $embedding,
-      tier = $tier,
-      trust = $trust,
-      kind = $kind,
-      author = $author,
-      source = $source,
-      occurred_at = $occurred_at,
-      ingested_at = $ingested_at,
-      scope = $scope,
-      namespace = $namespace,
-      access_level = $access_level,
-      when_to_use = $when_to_use,
-      steps = $steps,
-      failure_modes = $failure_modes,
-      evidence_cids = $evidence_cids,
-      success_count = $success_count,
-      fail_count = $fail_count`,
-    {
-      cid,
-      content: input.content,
-      summary,
-      embedding,
-      tier,
-      trust,
-      kind: input.kind,
-      author: input.author,
-      source: resolvedSource,
-      occurred_at: new DateTime(now),
-      ingested_at: new DateTime(now),
-      scope: normalizedScope,
-      namespace,
-      access_level: accessLevel,
-      when_to_use: procedureMeta.when_to_use,
-      steps: procedureMeta.steps,
-      failure_modes: procedureMeta.failure_modes,
-      evidence_cids: procedureMeta.evidence_cids,
-      success_count: procedureMeta.success_count,
-      fail_count: procedureMeta.fail_count,
-    }
+    `CREATE context_node CONTENT $row`,
+    { row: createRow }
   );
   incrementCounter('records_created');
 
@@ -2200,29 +2183,30 @@ export async function addNamespace(
     { namespace: normalized }
   );
 
+  // Surreal option<string> fields reject JSON/JS null — only set provided keys.
+  const row: Record<string, unknown> = {
+    namespace: normalized,
+    created_at: new DateTime(new Date().toISOString()),
+  };
+  if (description !== undefined) row.description = description;
+  if (owner !== undefined) row.owner = owner;
+  if (policy?.default_access !== undefined) row.default_access = policy.default_access;
+  if (policy?.max_access !== undefined) row.max_access = policy.max_access;
+
   if (existing && existing.length > 0) {
-    await db.query(
-      `UPDATE namespace_registry SET description = $description, owner = $owner, default_access = $default_access, max_access = $max_access WHERE namespace = $namespace`,
-      {
-        namespace: normalized,
-        description: description || null,
-        owner: owner || null,
-        default_access: policy?.default_access || null,
-        max_access: policy?.max_access || null,
-      }
-    );
+    const patch: Record<string, unknown> = {};
+    if (description !== undefined) patch.description = description;
+    if (owner !== undefined) patch.owner = owner;
+    if (policy?.default_access !== undefined) patch.default_access = policy.default_access;
+    if (policy?.max_access !== undefined) patch.max_access = policy.max_access;
+    if (Object.keys(patch).length > 0) {
+      await db.query(
+        `UPDATE namespace_registry MERGE $patch WHERE namespace = $namespace`,
+        { namespace: normalized, patch }
+      );
+    }
   } else {
-    await db.query(
-      `CREATE namespace_registry SET namespace = $namespace, description = $description, owner = $owner, default_access = $default_access, max_access = $max_access, created_at = $now`,
-      {
-        namespace: normalized,
-        description: description || null,
-        owner: owner || null,
-        default_access: policy?.default_access || null,
-        max_access: policy?.max_access || null,
-        now: new DateTime(new Date().toISOString()),
-      }
-    );
+    await db.query(`CREATE namespace_registry CONTENT $row`, { row });
   }
 }
 

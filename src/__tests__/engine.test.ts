@@ -169,35 +169,38 @@ class FakeDb {
       return [[] as T];
     }
 
-    if (sql.startsWith('CREATE context_node SET')) {
-      const id = `context_node:${params.cid || this.contextNodes.length}`;
+    if (sql.startsWith('CREATE context_node SET') || sql.startsWith('CREATE context_node CONTENT')) {
+      const row = (sql.includes('CONTENT') && params.row && typeof params.row === 'object')
+        ? params.row as Record<string, unknown>
+        : params;
+      const id = `context_node:${row.cid || this.contextNodes.length}`;
       const node: ContextNode = {
         id,
-        cid: String(params.cid || ''),
-        content: String(params.content || ''),
-        summary: String(params.summary || ''),
-        embedding: Array.isArray(params.embedding) ? params.embedding as number[] : [],
-        tier: params.tier as ContextNode['tier'],
-        trust: params.trust as Trust,
-        kind: params.kind as ContextNode['kind'],
-        author: String(params.author || ''),
-        source: params.source as ContextNode['source'],
-        occurred_at: typeof params.occurred_at === 'string'
-          ? params.occurred_at
+        cid: String(row.cid || ''),
+        content: String(row.content || ''),
+        summary: String(row.summary || ''),
+        embedding: Array.isArray(row.embedding) ? row.embedding as number[] : [],
+        tier: row.tier as ContextNode['tier'],
+        trust: row.trust as Trust,
+        kind: row.kind as ContextNode['kind'],
+        author: String(row.author || ''),
+        source: row.source as ContextNode['source'],
+        occurred_at: typeof row.occurred_at === 'string'
+          ? row.occurred_at
           : new Date().toISOString(),
-        ingested_at: typeof params.ingested_at === 'string'
-          ? params.ingested_at
+        ingested_at: typeof row.ingested_at === 'string'
+          ? row.ingested_at
           : new Date().toISOString(),
-        scope: Array.isArray(params.scope) ? params.scope as string[] : [],
-        namespace: String(params.namespace || 'default'),
+        scope: Array.isArray(row.scope) ? row.scope as string[] : [],
+        namespace: String(row.namespace || 'default'),
         expiry: null,
-        access_level: (params.access_level as ContextNode['access_level']) || 'internal',
-        when_to_use: (params.when_to_use as string | null) ?? null,
-        steps: (params.steps as string | null) ?? null,
-        failure_modes: (params.failure_modes as string | null) ?? null,
-        evidence_cids: Array.isArray(params.evidence_cids) ? params.evidence_cids as string[] : [],
-        success_count: typeof params.success_count === 'number' ? params.success_count : 0,
-        fail_count: typeof params.fail_count === 'number' ? params.fail_count : 0,
+        access_level: (row.access_level as ContextNode['access_level']) || 'internal',
+        when_to_use: (row.when_to_use as string | null) ?? null,
+        steps: (row.steps as string | null) ?? null,
+        failure_modes: (row.failure_modes as string | null) ?? null,
+        evidence_cids: Array.isArray(row.evidence_cids) ? row.evidence_cids as string[] : [],
+        success_count: typeof row.success_count === 'number' ? row.success_count : 0,
+        fail_count: typeof row.fail_count === 'number' ? row.fail_count : 0,
       };
       this.contextNodes.push(node);
       return [[{ ...node }] as T];
